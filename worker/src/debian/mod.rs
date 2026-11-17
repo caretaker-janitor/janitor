@@ -98,6 +98,9 @@ pub fn debian_make_changes(
     if let Some(chroot) = env.get("CHROOT") {
         dist_env.insert("SCHROOT".to_string(), chroot.to_string());
     }
+    if let Some(session) = env.get("SESSION") {
+        dist_env.insert("SESSION".to_string(), session.to_string());
+    }
 
     let debian_path = subpath.join("debian");
 
@@ -461,6 +464,7 @@ mod tests {
         let target = DebianTarget::new(maplit::hashmap! {
             "COMMITTER".to_string() => "Joe Example <joe@example.com>".to_string(),
             "DEB_UPDATE_CHANGELOG".to_string() => "auto".to_string(),
+            "SESSION".to_string() => "unshare:sid".to_string(),
         });
 
         let tree =
@@ -498,6 +502,22 @@ mod tests {
         assert_eq!(result.description(), Some("Do a thing\n".to_string()));
         assert_eq!(result.context(), serde_json::Value::Null);
         assert_eq!(result.tags(), Vec::new());
+
+        let result = target
+            .make_changes(
+                &tree,
+                std::path::Path::new(""),
+                &["sh", "-c", "touch bar; echo \"$DIST\""],
+                output_directory.as_ref(),
+                None,
+            )
+            .unwrap();
+        let dist = result.description().unwrap();
+        assert!(
+            dist.starts_with("SESSION=unshare:sid janitor-dist "),
+            "{}",
+            dist
+        );
     }
 
     fn validate_target() -> DebianTarget {
