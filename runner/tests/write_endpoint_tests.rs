@@ -2275,6 +2275,144 @@ async fn assign_sends_opened_branch_url() {
     );
 }
 
+/// Assign one run of a Debian campaign built on "unstable" under
+/// `config` (protobuf text with the distributions and that campaign), and
+/// return its build config as the runner typed it and as the worker reads it.
+async fn assign_debian_build(
+    config: &str,
+    codebase: &str,
+) -> Option<(
+    janitor_types::api::runner::DebianBuildAssignment,
+    janitor_types::api::worker::DebianBuildConfig,
+)> {
+    let config = janitor::config::read_string(config).unwrap();
+    let mut builder = test_utils::TestConfigBuilder::new();
+    for campaign in config.campaign {
+        builder = builder.with_campaign_config(campaign);
+    }
+    for distribution in config.distribution {
+        builder = builder.with_distribution(distribution);
+    }
+    let Some((app, state)) =
+        test_utils::create_test_app_with_state_with_config_if_available(builder)
+            .await
+            .expect("test app setup should either succeed or return None cleanly")
+    else {
+        eprintln!("skipping: no test resources");
+        return None;
+    };
+
+    let body = assign_one(app, &state, codebase).await;
+    let worker_config: janitor_types::api::worker::DebianBuildConfig =
+        serde_json::from_value(body["build"]["config"].clone()).unwrap();
+    let assignment: janitor_types::api::runner::AssignmentResponse =
+        serde_json::from_value(body).unwrap();
+    let janitor_types::api::runner::BuildAssignmentConfig::Debian(debian) = assignment.build.config
+    else {
+        panic!("expected a Debian build config");
+    };
+    Some((debian, worker_config))
+}
+
+/// A Debian assignment carries the lintian profile and suppressed tags
+/// of the campaign's base distribution, in the form the worker reads.
+#[tokio::test]
+async fn assign_debian_build_carries_distribution_lintian() {
+    let Some((debian, worker_config)) = assign_debian_build(
+        r#"
+distribution {
+  name: "unstable"
+  lintian_profile: "debian"
+  lintian_suppress_tag: "bad-distribution-in-changes-file"
+  lintian_suppress_tag: "no-nmu-in-changelog"
+}
+distribution {
+  name: "other"
+  lintian_profile: "other"
+  lintian_suppress_tag: "unrelated-tag"
+}
+campaign {
+  name: "test-campaign"
+  command: "true"
+  debian_build {
+    base_distribution: "unstable"
+  }
+}
+"#,
+        "assign-debian-lintian-cb",
+    )
+    .await
+    else {
+        return;
+    };
+
+    let tags = vec![
+        "bad-distribution-in-changes-file".to_string(),
+        "no-nmu-in-changelog".to_string(),
+    ];
+    assert_eq!(
+        debian.lintian,
+        janitor_types::api::runner::LintianAssignment {
+            profile: Some("debian".to_string()),
+            suppress_tags: tags.clone(),
+        }
+    );
+    assert_eq!(worker_config.lintian.profile.as_deref(), Some("debian"));
+    assert_eq!(worker_config.lintian.suppress_tags, Some(tags));
+}
+
+/// Without lintian settings on the base distribution, or without the
+/// base distribution in the config, the assignment sets neither, so the
+/// worker passes no profile and no `--suppress-tags`.
+#[tokio::test]
+async fn assign_debian_build_without_distribution_lintian() {
+    for (config, codebase) in [
+        (
+            r#"
+distribution {
+  name: "unstable"
+}
+campaign {
+  name: "test-campaign"
+  command: "true"
+  debian_build {
+    base_distribution: "unstable"
+  }
+}
+"#,
+            "assign-debian-no-lintian-cb",
+        ),
+        (
+            r#"
+distribution {
+  name: "other"
+  lintian_profile: "other"
+  lintian_suppress_tag: "unrelated-tag"
+}
+campaign {
+  name: "test-campaign"
+  command: "true"
+  debian_build {
+    base_distribution: "unstable"
+  }
+}
+"#,
+            "assign-debian-no-distribution-cb",
+        ),
+    ] {
+        let Some((debian, worker_config)) = assign_debian_build(config, codebase).await else {
+            return;
+        };
+        assert_eq!(
+            debian.lintian,
+            janitor_types::api::runner::LintianAssignment::default(),
+            "{codebase}"
+        );
+        assert_eq!(worker_config.lintian.profile, None, "{codebase}");
+        assert_eq!(worker_config.lintian.suppress_tags, None, "{codebase}");
+    }
+}
+
 /// Like Python, `additional_colocated_branches` comes from the branches
 /// that exist next to the opened main branch.
 #[tokio::test]

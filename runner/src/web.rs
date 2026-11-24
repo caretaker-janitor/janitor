@@ -17,8 +17,8 @@ use janitor_types::api::runner::{
     ActiveRunResponse, AssignRejectedResponse, AssignmentBranch, AssignmentBuild,
     AssignmentCodemod, AssignmentResponse, AssignmentTargetRepository, BuildAssignmentConfig,
     CleanupRunsResponse, CurrentStageResponse, DebianBuildAssignment, EmptyResponse, ErrorResponse,
-    FinishConflictResponse, GenericBuildAssignment, MessageResponse, PeekResponse,
-    PublishStatusUpdate, QueueEntry, QueuePositionResponse, QueueStatsResponse,
+    FinishConflictResponse, GenericBuildAssignment, LintianAssignment, MessageResponse,
+    PeekResponse, PublishStatusUpdate, QueueEntry, QueuePositionResponse, QueueStatsResponse,
     RateLimitedResponse, ReasonResponse, ReprocessLogsRequest, ReprocessRunLogsRequest,
     ReprocessRunLogsResponse, ReprocessingRun, ResultBranchEntry, ResumeAssignment,
     ResumeChainResponse, ResumeCheckResponse, ResumeDescendantsResponse, ResumeValidationResponse,
@@ -4262,6 +4262,12 @@ async fn assign_work_internal(
                 })
                 .unwrap_or_default(),
             dep_server_url: state.public_dep_server_url.clone(),
+            lintian: LintianAssignment {
+                profile: dist.and_then(|d| d.lintian_profile.clone()),
+                suppress_tags: dist
+                    .map(|d| d.lintian_suppress_tag.clone())
+                    .unwrap_or_default(),
+            },
         };
 
         ("debian", BuildAssignmentConfig::Debian(build_assignment))

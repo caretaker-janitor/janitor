@@ -983,6 +983,24 @@ pub struct DebianBuildAssignment {
     pub extra_repositories: Vec<String>,
     /// URL of the dependency server.
     pub dep_server_url: Option<String>,
+    /// Lintian settings of the base distribution.
+    pub lintian: LintianAssignment,
+}
+
+/// Lintian settings in a Debian assignment.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct LintianAssignment {
+    /// Lintian profile to check the build with.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    /// Tags to leave out of the lintian result.
+    #[serde(
+        rename = "suppress-tags",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub suppress_tags: Vec<String>,
 }
 
 /// Generic build configuration in an assignment.
