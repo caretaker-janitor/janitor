@@ -65,3 +65,24 @@ fn test_template_context() {
     );
     assert!(template_context(&serde_json::Value::Null, None).is_empty());
 }
+
+#[test]
+fn test_proposal_labels() {
+    let campaign = Campaign::new("lintian-fixes").unwrap();
+    assert_eq!(
+        proposal_labels(&campaign, &["debian".to_string(), "automated".to_string()]),
+        vec!["lintian-fixes", "debian", "automated"]
+    );
+    assert_eq!(proposal_labels(&campaign, &[]), vec!["lintian-fixes"]);
+    assert_eq!(
+        proposal_labels(
+            &campaign,
+            &[
+                "automated".to_string(),
+                "lintian-fixes".to_string(),
+                "automated".to_string()
+            ]
+        ),
+        vec!["lintian-fixes", "automated"]
+    );
+}

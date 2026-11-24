@@ -428,6 +428,7 @@ pub fn publish_one(
         &request.campaign,
         request.commit_message_template.as_deref(),
         request.title_template.as_deref(),
+        &request.labels,
         &request.codemod_result,
         request.mode,
         &request.role,
@@ -475,6 +476,18 @@ fn template_context(
     context
 }
 
+/// Labels for a merge proposal: the campaign name, then the labels
+/// configured for the campaign, each once.
+fn proposal_labels(campaign: &Campaign, configured: &[String]) -> Vec<String> {
+    let mut labels = vec![campaign.to_string()];
+    for label in configured {
+        if !labels.contains(label) {
+            labels.push(label.clone());
+        }
+    }
+    labels
+}
+
 /// Publish changes from a source branch to a target branch for the
 /// given mode (propose, push, etc.), generating descriptions and commit
 /// messages from the campaign templates.
@@ -483,6 +496,7 @@ pub fn publish(
     campaign: &Campaign,
     commit_message_template: Option<&str>,
     title_template: Option<&str>,
+    labels: &[String],
     codemod_result: &serde_json::Value,
     mode: Mode,
     role: &str,
@@ -631,7 +645,7 @@ pub fn publish(
         .map(|x| x.supports_merge_proposal_labels())
         .unwrap_or(false)
     {
-        Some(vec![campaign.to_string()])
+        Some(proposal_labels(campaign, labels))
     } else {
         None
     };

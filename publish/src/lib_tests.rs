@@ -332,6 +332,7 @@ fn worker_request() -> PublishOneRequest {
         codemod_result: serde_json::json!({}),
         commit_message_template: None,
         title_template: None,
+        labels: vec![],
         existing_mp_url: None,
         extra_context: None,
         mode: Mode::Propose,

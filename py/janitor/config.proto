@@ -81,6 +81,7 @@ message MergeProposalConfig {
 
    optional string title = 3;
 
+   // Labels to set on merge proposals, next to the campaign name.
    repeated string label = 4;
 };
 
