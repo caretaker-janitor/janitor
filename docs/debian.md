@@ -51,5 +51,5 @@ $ sudo apt update
 $ sudo apt install -t lintian-fixes <package>
 ```
 
-Each changeset's page, `/cupboard/cs/<id>/`, shows the lines for a suite
+Each changeset's page, `/cupboard/cs/<id>`, shows the lines for a suite
 with only that changeset's packages.

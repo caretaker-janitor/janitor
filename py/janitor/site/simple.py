@@ -673,7 +673,7 @@ async def create_app(
         name="generic-candidates",
     )
     app.router.add_get(
-        "/{campaign:" + CAMPAIGN_REGEX + "}/c",
+        "/{campaign:" + CAMPAIGN_REGEX + "}/c/",
         handle_generic_codebase_query_redirect,
         name="generic-codebase-query-redirect",
     )

@@ -530,13 +530,13 @@ async def test_campaign_list(aiohttp_client, db):
 async def test_campaign(aiohttp_client, db):
     client = await create_client(aiohttp_client, db, config=_CAMPAIGN_CONFIG)
     for name in ["lintian-fixes", "generic"]:
-        resp = await client.get(f"/cupboard/campaign/{name}/", allow_redirects=False)
+        resp = await client.get(f"/cupboard/campaign/{name}", allow_redirects=False)
         assert resp.status == 200
 
 
 async def test_campaign_unknown_returns_404(aiohttp_client, db):
     client = await create_client(aiohttp_client, db, config=_CAMPAIGN_CONFIG)
-    resp = await client.get("/cupboard/campaign/nonexistent/", allow_redirects=False)
+    resp = await client.get("/cupboard/campaign/nonexistent", allow_redirects=False)
     assert resp.status == 404
 
 
@@ -553,14 +553,14 @@ async def test_run_redirect(aiohttp_client, db):
             finish_time=now,
         )
 
-    resp = await client.get("/cupboard/run/somerun/", allow_redirects=False)
+    resp = await client.get("/cupboard/run/somerun", allow_redirects=False)
     assert resp.status == 308
     assert resp.headers["Location"] == "/cupboard/c/foo/somerun/"
 
 
 async def test_run_redirect_unknown_run_returns_404(aiohttp_client, db):
     client = await create_client(aiohttp_client, db)
-    resp = await client.get("/cupboard/run/nonexistent/", allow_redirects=False)
+    resp = await client.get("/cupboard/run/nonexistent", allow_redirects=False)
     assert resp.status == 404
 
 

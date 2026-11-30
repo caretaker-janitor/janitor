@@ -77,16 +77,46 @@ async def test_create_app():
     await create_app(config=create_config(), redis=FakeRedis())
 
 
+async def test_page_routes_end_in_slash_only_with_subpages():
+    _private_app, app = await create_app(
+        config=create_config(),
+        redis=FakeRedis(),
+        publisher_url="http://publisher.invalid/",
+        archiver_url="http://archiver.invalid/",
+        vcs_managers={
+            "git": RemoteGitVcsManager("http://git.invalid/git/"),
+            "bzr": RemoteBzrVcsManager("http://bzr.invalid/bzr/"),
+        },
+    )
+    paths = {
+        resource.canonical
+        for resource in app.router.resources()
+        if isinstance(resource, (web.PlainResource, web.DynamicResource))
+        and any(route.method == "GET" for route in resource)
+    }
+    # The repositories under it are served by the VCS stores.
+    paths.remove("/{vcs}/")
+    for path in paths:
+        parent = path.rstrip("/") + "/"
+        has_subpages = any(p != path and p.startswith(parent) for p in paths)
+        assert path.endswith("/") == has_subpages, path
+
+
 async def test_codebase_query_redirect(aiohttp_client, database_location):
     _private_app, app = await create_app(
         config=create_config(database_location), redis=FakeRedis()
     )
     client = await aiohttp_client(app)
     resp = await client.get(
-        "/lintian-fixes/c", params={"codebase": "foo"}, allow_redirects=False
+        "/lintian-fixes/c/", params={"codebase": "foo"}, allow_redirects=False
     )
     assert resp.status == 302
     assert resp.headers["Location"] == "/lintian-fixes/c/foo/"
+    resp = await client.get(
+        "/lintian-fixes/c", params={"codebase": "foo"}, allow_redirects=False
+    )
+    assert resp.status == 308
+    assert resp.headers["Location"] == "/lintian-fixes/c/?codebase=foo"
 
 
 async def test_ws_notifications_forwards_redis_channels(
@@ -127,7 +157,7 @@ async def test_codebase_query_redirect_missing_param_returns_400(
         config=create_config(database_location), redis=FakeRedis()
     )
     client = await aiohttp_client(app)
-    resp = await client.get("/lintian-fixes/c", allow_redirects=False)
+    resp = await client.get("/lintian-fixes/c/", allow_redirects=False)
     assert resp.status == 400
 
 
@@ -139,7 +169,7 @@ async def test_codebase_query_redirect_empty_param_returns_400(
     )
     client = await aiohttp_client(app)
     resp = await client.get(
-        "/lintian-fixes/c", params={"codebase": ""}, allow_redirects=False
+        "/lintian-fixes/c/", params={"codebase": ""}, allow_redirects=False
     )
     assert resp.status == 400
 
