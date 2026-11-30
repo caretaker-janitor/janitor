@@ -1791,38 +1791,51 @@ async fn get_credentials(State(state): State<Arc<AppState>>) -> Response {
 
 // Health and ready handlers are now provided by shared_web module
 
-/// Re-fetch a stale merge-proposal URL to discover whether it has
-/// moved (`update_canonical_url`) or disappeared
-/// (`delete_proposal_info`). Other status codes are logged and ignored.
+/// Look a stale merge proposal up on its forge, with the publisher's
+/// forge credentials, to discover whether it has moved
+/// (`update_canonical_url`) or is gone (`delete_proposal_info`).
 /// Reused by `queue::check_stragglers`.
 pub(crate) async fn check_straggler(
     proposal_info_manager: &crate::proposal_info::ProposalInfoManager,
     url: &url::Url,
 ) {
-    let resp = match reqwest::get(url.to_string()).await {
-        Ok(resp) => resp,
-        Err(e) => {
-            log::warn!("Got error loading straggler {}: {}", url, e);
-            return;
-        }
-    };
+    let lookup_url = url.clone();
+    // get_proposal_by_url is a blocking PyO3 call.
+    let lookup = tokio::task::spawn_blocking(move || {
+        breezyshim::forge::get_proposal_by_url(&lookup_url)?.url()
+    })
+    .await;
+    match lookup {
+        Ok(lookup) => apply_straggler_lookup(proposal_info_manager, url, lookup).await,
+        Err(e) => log::warn!("Task join error checking straggler {}: {}", url, e),
+    }
+}
 
-    let status = resp.status();
-    if status == reqwest::StatusCode::OK {
-        if resp.url() != url {
-            if let Err(e) = proposal_info_manager
-                .update_canonical_url(url, resp.url())
-                .await
-            {
-                log::warn!("update_canonical_url failed for {}: {}", url, e);
+/// Update the row of a straggler from the forge's answer: a different
+/// URL moves the row, a 404 for the proposal or its project deletes it,
+/// and any other error leaves it as it is.
+async fn apply_straggler_lookup(
+    proposal_info_manager: &crate::proposal_info::ProposalInfoManager,
+    url: &url::Url,
+    lookup: Result<url::Url, BrzError>,
+) {
+    match lookup {
+        Ok(canonical_url) => {
+            if &canonical_url != url {
+                if let Err(e) = proposal_info_manager
+                    .update_canonical_url(url, &canonical_url)
+                    .await
+                {
+                    log::warn!("update_canonical_url failed for {}: {}", url, e);
+                }
             }
         }
-    } else if status == reqwest::StatusCode::NOT_FOUND {
-        if let Err(e) = proposal_info_manager.delete_proposal_info(url).await {
-            log::warn!("delete_proposal_info failed for {}: {}", url, e);
+        Err(BrzError::UnexpectedHttpStatus { code: 404, .. }) | Err(BrzError::NoSuchProject(_)) => {
+            if let Err(e) = proposal_info_manager.delete_proposal_info(url).await {
+                log::warn!("delete_proposal_info failed for {}: {}", url, e);
+            }
         }
-    } else {
-        log::warn!("Got status {} loading straggler {}", status.as_u16(), url);
+        Err(e) => log::warn!("Got error loading straggler {}: {}", url, e),
     }
 }
 
@@ -3009,5 +3022,56 @@ acIBANPYup0ov/aq2XHOEpmkaaw9B6gSHz4uf1urZs/js/sE
         .unwrap();
         assert_eq!(binary.len(), 228);
         assert_eq!(super::armor_public_key(&binary).unwrap(), expected);
+    }
+
+    janitor::test_with_database! {
+        schema = Core;
+        async fn test_apply_straggler_lookup(test_db: TestDatabase) {
+            use breezyshim::error::Error as BrzError;
+            let pool = test_db.pool();
+            let url = |n: u32| {
+                url::Url::parse(&format!("https://forge.example/o/r/pull/{}", n)).unwrap()
+            };
+            let http_error = |code: u16| BrzError::UnexpectedHttpStatus {
+                url: url::Url::parse("https://api.forge.example/repos/o/r/pulls/1").unwrap(),
+                code,
+                extra: None,
+                headers: HashMap::new(),
+            };
+            let lookups = vec![
+                (url(1), Ok(url(1))),
+                (url(2), Ok(url(20))),
+                (url(3), Err(http_error(404))),
+                (url(4), Err(BrzError::NoSuchProject("o/r".to_string()))),
+                (url(5), Err(http_error(403))),
+                (url(6), Err(http_error(500))),
+                (url(7), Err(BrzError::UnsupportedForge(url(7)))),
+                (url(8), Err(BrzError::ForgeLoginRequired)),
+            ];
+            for (mp_url, _) in &lookups {
+                sqlx::query("INSERT INTO merge_proposal (url, status) VALUES ($1, 'open')")
+                    .bind(mp_url.as_str())
+                    .execute(pool)
+                    .await
+                    .unwrap();
+            }
+            let proposal_info_manager =
+                crate::proposal_info::ProposalInfoManager::new(pool.clone(), None).await;
+            for (mp_url, lookup) in lookups {
+                super::apply_straggler_lookup(&proposal_info_manager, &mp_url, lookup).await;
+            }
+
+            let urls: Vec<String> =
+                sqlx::query_scalar("SELECT url FROM merge_proposal ORDER BY url")
+                    .fetch_all(pool)
+                    .await
+                    .unwrap();
+            // 2 moved to 20, 3 and 4 are gone, the others stay.
+            let expected: Vec<String> = [1, 20, 5, 6, 7, 8]
+                .into_iter()
+                .map(|n| url(n).to_string())
+                .collect();
+            assert_eq!(urls, expected);
+        }
     }
 }
