@@ -1048,6 +1048,12 @@ pub async fn process_single_item(
         })?
     };
 
+    // Serve the logs from /logs while the run is going. Declared after
+    // the TempDir, so the guard is dropped (and the path forgotten)
+    // before the directory is removed.
+    state.write().unwrap().output_directory = Some(output_directory.path().to_path_buf());
+    let _output_directory_guard = OutputDirectoryGuard(state.clone());
+
     let assignment_ = assignment.clone();
 
     let output_directory_ = output_directory.path().to_path_buf();
@@ -1176,6 +1182,18 @@ pub async fn process_single_item(
     }
 
     Ok(())
+}
+
+/// Forgets the output directory of the current run when dropped.
+struct OutputDirectoryGuard(std::sync::Arc<std::sync::RwLock<AppState>>);
+
+impl Drop for OutputDirectoryGuard {
+    fn drop(&mut self) {
+        self.0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .output_directory = None;
+    }
 }
 
 fn push_error_to_worker_failure(e: BrzError, stage: Vec<String>) -> WorkerFailure {
@@ -1609,6 +1627,207 @@ check:
         assert_eq!(metadata.branches, vec![]);
         assert_eq!(metadata.tags, vec![]);
         std::mem::drop(env);
+    }
+
+    /// What the worker's own web app answered while the mock runner
+    /// was handling `/finish`, i.e. while the run was still going.
+    #[derive(Debug, Default)]
+    struct SeenAtFinish {
+        logs_status: u16,
+        log_names: Vec<String>,
+        worker_log_status: u16,
+    }
+
+    #[derive(Clone)]
+    struct MockRunner {
+        assignment: Assignment,
+        worker_state: std::sync::Arc<std::sync::RwLock<AppState>>,
+        finish_status: axum::http::StatusCode,
+        seen: std::sync::Arc<std::sync::Mutex<Option<SeenAtFinish>>>,
+    }
+
+    async fn worker_get(
+        state: &std::sync::Arc<std::sync::RwLock<AppState>>,
+        uri: &str,
+    ) -> (u16, String) {
+        use tower::ServiceExt;
+        let request = axum::http::Request::builder()
+            .uri(uri)
+            .header("Accept", "application/json")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = crate::web::app(state.clone())
+            .oneshot(request)
+            .await
+            .unwrap();
+        let status = response.status().as_u16();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, String::from_utf8(body.to_vec()).unwrap())
+    }
+
+    async fn mock_assign(
+        axum::extract::State(runner): axum::extract::State<MockRunner>,
+    ) -> impl axum::response::IntoResponse {
+        (
+            axum::http::StatusCode::CREATED,
+            axum::Json(runner.assignment.clone()),
+        )
+    }
+
+    async fn mock_finish(
+        axum::extract::State(runner): axum::extract::State<MockRunner>,
+        _body: axum::body::Bytes,
+    ) -> impl axum::response::IntoResponse {
+        let (logs_status, logs) = worker_get(&runner.worker_state, "/logs").await;
+        let (worker_log_status, _) = worker_get(&runner.worker_state, "/logs/worker.log").await;
+        *runner.seen.lock().unwrap() = Some(SeenAtFinish {
+            logs_status,
+            log_names: serde_json::from_str(&logs).unwrap_or_default(),
+            worker_log_status,
+        });
+        let body = if runner.finish_status.is_success() {
+            serde_json::json!({
+                "id": runner.assignment.id,
+                "filenames": [],
+                "logs": [],
+                "artifacts": [],
+                "result": {"code": "success"},
+            })
+        } else {
+            serde_json::json!({"reason": "unknown-run"})
+        };
+        (runner.finish_status, axum::Json(body))
+    }
+
+    /// Run one item against a mock runner that answers `/finish` with
+    /// `finish_status`, and check the worker's `/logs` during and after
+    /// the run.
+    async fn check_logs_during_run(finish_status: axum::http::StatusCode) {
+        let env = breezyshim::testing::TestEnv::new();
+        let tmp_path = env.working_dir.as_path();
+        let wt =
+            breezyshim::controldir::create_standalone_workingtree(&tmp_path.join("main"), "git")
+                .unwrap();
+        wt.build_commit()
+            .message("Initial commit")
+            .allow_pointless(true)
+            .commit()
+            .unwrap();
+        // A file where the VCS store should be, so the run fails quickly
+        // at the push.
+        std::fs::write(tmp_path.join("target"), "").unwrap();
+        let output_base = tmp_path.join("output");
+        std::fs::create_dir(&output_base).unwrap();
+
+        let worker_state = std::sync::Arc::new(std::sync::RwLock::new(AppState::default()));
+        let runner = MockRunner {
+            assignment: janitor_types::api::worker::Assignment {
+                id: RunId::new("run-id").unwrap(),
+                queue_id: 1,
+                campaign: Campaign::new("mycampaign").unwrap(),
+                codebase: CodebaseName::new("mycodebase").unwrap(),
+                force_build: false,
+                branch: janitor_types::api::worker::Branch {
+                    cached_url: None,
+                    vcs_type: VcsType::Git,
+                    url: Some(wt.branch().get_user_url()),
+                    subpath: PathBuf::new(),
+                    additional_colocated_branches: None,
+                    default_empty: false,
+                },
+                resume: None,
+                target_repository: janitor_types::api::worker::TargetRepository {
+                    url: Url::from_directory_path(tmp_path.join("target")).unwrap(),
+                },
+                skip_setup_validation: false,
+                codemod: janitor_types::api::worker::Codemod {
+                    command: "sh -c 'echo foo > bar'".to_string(),
+                    environment: HashMap::new(),
+                },
+                env: HashMap::new(),
+                build: janitor_types::api::worker::Build {
+                    target: "generic".to_string(),
+                    config: serde_json::json!({"chroot": null, "dep_server_url": null}),
+                    environment: HashMap::new(),
+                },
+            },
+            worker_state: worker_state.clone(),
+            finish_status,
+            seen: Default::default(),
+        };
+        let app = axum::Router::new()
+            .route("/active-runs", axum::routing::post(mock_assign))
+            .route(
+                "/active-runs/{run_id}/finish",
+                axum::routing::post(mock_finish),
+            )
+            .with_state(runner.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url: Url = format!("http://{}/", listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        assert_eq!(worker_get(&worker_state, "/logs").await.0, 404);
+
+        let client =
+            crate::client::Client::new(base_url, crate::client::Credentials::None, "test").unwrap();
+        let result = process_single_item(
+            &client,
+            None,
+            "test-node",
+            None,
+            None,
+            None,
+            None,
+            false,
+            Some(&output_base),
+            worker_state.clone(),
+        )
+        .await;
+        match result {
+            Ok(()) => assert!(finish_status.is_success()),
+            Err(SingleItemError::ResultUploadFailure(e)) => {
+                assert!(!finish_status.is_success(), "{}", e)
+            }
+            Err(_) => panic!("unexpected error from process_single_item"),
+        }
+
+        // While the run was going, /logs listed its logs and served them.
+        let seen = runner
+            .seen
+            .lock()
+            .unwrap()
+            .take()
+            .expect("/finish was called");
+        assert_eq!(seen.logs_status, 200, "{:?}", seen);
+        assert!(
+            seen.log_names.contains(&"worker.log".to_string()),
+            "{:?}",
+            seen
+        );
+        assert_eq!(seen.worker_log_status, 200, "{:?}", seen);
+
+        // Afterwards the directory is gone and /logs no longer points at it.
+        assert_eq!(worker_state.read().unwrap().output_directory, None);
+        assert_eq!(worker_get(&worker_state, "/logs").await.0, 404);
+        assert_eq!(worker_get(&worker_state, "/logs/worker.log").await.0, 404);
+        assert_eq!(std::fs::read_dir(&output_base).unwrap().count(), 0);
+        std::mem::drop(env);
+    }
+
+    #[serial]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_logs_served_during_run() {
+        check_logs_during_run(axum::http::StatusCode::OK).await;
+    }
+
+    #[serial]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_logs_forgotten_after_failed_upload() {
+        check_logs_during_run(axum::http::StatusCode::NOT_FOUND).await;
     }
 
     /*
