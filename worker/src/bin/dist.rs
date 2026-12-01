@@ -6,6 +6,7 @@ use ognibuild::dist::dist;
 use ognibuild::logs::{DirectoryLogManager, LogManager, LogMode, NoLogManager};
 use ognibuild::session::Session;
 use std::path::PathBuf;
+use std::process::ExitCode;
 
 #[derive(Parser)]
 struct Args {
@@ -86,7 +87,7 @@ fn report_apt_failure(e: ognibuild::debian::apt::Error) -> ! {
     }
 }
 
-fn main() -> Result<(), i32> {
+fn main() -> ExitCode {
     let args = Args::parse();
 
     args.logging.init();
@@ -228,12 +229,14 @@ fn main() -> Result<(), i32> {
         Ok(t) => {
             log::info!("Dist tarball {} created successfully", t.to_str().unwrap());
         }
+        // Exit status 2 tells the caller that no tarball can be made this way, so it
+        // falls back to a plain export.
         Err(Error::Unimplemented) => {
-            return Err(2);
+            return ExitCode::from(2);
         }
         Err(Error::NoBuildSystemDetected) => {
             log::warn!("No build system detected, falling back to simple export.");
-            return Err(2);
+            return ExitCode::from(2);
         }
         Err(Error::Error(AnalyzedError::Unidentified {
             retcode,
@@ -268,5 +271,5 @@ fn main() -> Result<(), i32> {
         }
     }
 
-    Ok(())
+    ExitCode::SUCCESS
 }
