@@ -103,10 +103,7 @@
                                 {% endif %}
                             </td>
                             <td>
-                                {% for name in entry['logfilenames'] %}
-                                    <a href="/api/active-runs/{{ entry['id'] }}/log/{{ name }}">{{ name }}</a>
-                                    {% if not loop.last %}{% endif %}
-                                {% endfor %}
+                                <a href="/api/active-runs/{{ entry['id'] }}/log/">logs</a>
                             </td>
                             {% if entry.get('keepalive_age') %}
                                 <td>{{ format_duration(entry['keepalive_age']) }}</td>
@@ -118,7 +115,6 @@
                                     <button id="kill-{{ entry['id'] }}" onclick="kill('{{ entry['id'] }}')">Kill</button>
                                 </td>
                             {% endif %}
-                            <!-- TODO(jelmer): Link to logs -->
                         </tr>
                     {% else %}
                         <tr><td colspan="{%- if is_admin -%}8{%- else -%}7{%- endif -%}">Nothing is currently being processed.</td></tr>
@@ -179,9 +175,7 @@
                             tr.append('<td>' + format_duration(p['estimated_duration']) + '</td>');
                             tr.append('<td>' + format_duration(p['current_duration']) + '</td>');
                             tr.append('<td>' + p['worker'] + '</td>');
-                            tr.append('<td>' + $.map(p['logfilenames'], function(n, i) {
-                                return '<a href="/api/active-runs/' + p['id'] + '/log/' + n + '">' + n + '</a>';
-                            }).join(' ') + '</td>');
+                            tr.append('<td><a href="/api/active-runs/' + p['id'] + '/log/">logs</a></td>');
                             if ('last-keepalive' in p) {
                                 tr.append('<td>' + format_duration(p['keepalive_age']) + '</td>');
                                 if (p['mia']) {

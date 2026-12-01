@@ -236,6 +236,44 @@ async def test_queue(aiohttp_client, db):
     assert result["rate_limit_hosts"] == {"salsa.debian.org": datetime(2099, 1, 1)}
 
 
+async def test_queue_links_to_logs_of_active_runs(aiohttp_client, db):
+    # The runner's status names no log files, the worker's list changes while
+    # a run goes on, so each row links to the run's live log index instead.
+    client = await create_client(aiohttp_client, db)
+    client.app["runner_status"] = {
+        "processing": [
+            {
+                "queue_id": queue_id,
+                "id": run_id,
+                "codebase": "sl",
+                "campaign": "lintian-fixes",
+                "estimated_duration": None,
+                "current_duration": 1.0,
+                "start_time": "2026-11-02T18:00:00+00:00",
+                "worker": "worker1",
+                "worker_link": None,
+                "backchannel": {},
+            }
+            for (queue_id, run_id) in [(1, "run-1"), (2, "run-2")]
+        ],
+        "avoid_hosts": [],
+        "rate_limit_hosts": {},
+    }
+    resp = await client.get("/cupboard/queue")
+    assert resp.status == 200
+    text = await resp.text()
+    soup = BeautifulSoup(text, "html.parser")
+    for run_id in ["run-1", "run-2"]:
+        row = soup.find("tr", id=f"active-{run_id}")
+        assert [(a.text, a["href"]) for a in row.find_all("a")] == [
+            ("sl", "/cupboard/c/sl/"),
+            ("logs", f"/api/active-runs/{run_id}/log/"),
+        ]
+    # Rows added by the live update link to the same place.
+    assert "'/log/\">logs</a></td>'" in text
+    assert "logfilenames" not in text
+
+
 async def test_publish_history(aiohttp_client, aiohttp_server, db):
     publisher_url = await _start_fake_publisher(aiohttp_server, publishes=[])
     client = await create_client(aiohttp_client, db, publisher_url=publisher_url)
