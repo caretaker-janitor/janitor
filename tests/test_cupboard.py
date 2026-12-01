@@ -29,6 +29,7 @@ from yarl import URL
 from janitor import utcnow
 from janitor.config import read_string as read_config_string
 from janitor.logs import LogRetrievalError, get_log_manager
+from janitor.queue import Queue
 from janitor.site import (
     TEMPLATE_ENV,
     classify_result_code,
@@ -44,10 +45,10 @@ from janitor.site.cupboard import (
     routes,
 )
 from janitor.site.cupboard.api import create_app as create_api_app
-from janitor.site.cupboard.queue import write_queue
+from janitor.site.cupboard.queue import BUCKET_DESCRIPTIONS, write_queue
 from janitor.site.pkg import read_log
 
-from .conftest import _insert_codebase, _insert_run
+from .conftest import _SCHEMA_DIR, _insert_codebase, _insert_run
 
 
 def _user_middleware(user):
@@ -189,6 +190,58 @@ async def test_history(aiohttp_client, db):
     client = await create_client(aiohttp_client, db)
     resp = await client.get("/cupboard/history")
     assert resp.status == 200
+
+
+def test_bucket_descriptions_match_schema():
+    # One description per queue bucket, in the order workers take them.
+    m = re.search(
+        r"CREATE TYPE queue_bucket AS ENUM\(([^)]*)\)",
+        (_SCHEMA_DIR / "state.sql").read_text(),
+    )
+    assert m
+    assert list(BUCKET_DESCRIPTIONS) == re.findall(r"'([^']*)'", m.group(1))
+    assert all(BUCKET_DESCRIPTIONS.values())
+
+
+async def test_queue_bucket_descriptions(aiohttp_client, db):
+    client = await create_client(aiohttp_client, db)
+
+    def bucket_rows(soup):
+        return [
+            [td.text for td in tr.find_all("td")]
+            for tr in soup.find(id="bucket-table").find_all("tr")
+        ]
+
+    resp = await client.get("/cupboard/queue")
+    assert resp.status == 200
+    soup = BeautifulSoup(await resp.text(), "html.parser")
+    assert bucket_rows(soup) == [["No entries."]]
+    assert soup.find(id="bucket-table").td["colspan"] == "3"
+
+    async with db.acquire() as conn:
+        queue = Queue(conn)
+        for codebase, bucket in [
+            ("sl", "default"),
+            ("hello", "default"),
+            ("cowsay", "manual"),
+            ("fortune-mod", "missing-deps"),
+        ]:
+            await _insert_codebase(conn, codebase)
+            await queue.add(
+                codebase=codebase,
+                campaign="lintian-fixes",
+                command="true",
+                bucket=bucket,
+            )
+
+    resp = await client.get("/cupboard/queue")
+    assert resp.status == 200
+    soup = BeautifulSoup(await resp.text(), "html.parser")
+    assert bucket_rows(soup) == [
+        ["manual", "1", BUCKET_DESCRIPTIONS["manual"]],
+        ["missing-deps", "1", BUCKET_DESCRIPTIONS["missing-deps"]],
+        ["default", "2", BUCKET_DESCRIPTIONS["default"]],
+    ]
 
 
 async def test_queue(aiohttp_client, db):

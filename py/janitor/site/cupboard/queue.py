@@ -24,6 +24,19 @@ import asyncpg
 from ... import utcnow
 from ...queue import Queue, QueueItem
 
+# What puts a run in each queue bucket. Workers take runs from the buckets
+# in the order of the queue_bucket enum, so this follows that order.
+BUCKET_DESCRIPTIONS = {
+    "update-existing-mp": "Refresh of an open merge proposal, for example after a conflict",
+    "manual": "Requested by hand, on the site or through the API",
+    "control": "Build of the unchanged base after a successful run, to compare",
+    "hook": "Push to the repository, reported by a webhook",
+    "reschedule": "Mass reschedule, or log reprocessing that changed a result",
+    "update-new-mp": "Retry after opening a new merge proposal failed",
+    "missing-deps": "Build of a dependency that another run is missing",
+    "default": "The normal schedule",
+}
+
 
 def _naive_utc(ts: str) -> datetime:
     return datetime.fromisoformat(ts).astimezone(timezone.utc).replace(tzinfo=None)
@@ -109,7 +122,10 @@ async def write_queue(
         queue = Queue(conn)
         return {
             "queue": [x async for x in get_queue(db, queue, limit)],
-            "buckets": await queue.get_buckets(),
+            "buckets": [
+                (name, count, BUCKET_DESCRIPTIONS.get(name))
+                for (name, count) in await queue.get_buckets()
+            ],
             "active_queue_ids": active_queue_ids,
             "processing": processing,
             "avoid_hosts": avoid_hosts,
