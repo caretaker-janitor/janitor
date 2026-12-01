@@ -434,6 +434,99 @@ impl std::fmt::Display for UploadFailure {
 
 impl std::error::Error for UploadFailure {}
 
+/// How long sending a result may go without progress: connecting, or a
+/// stretch of the upload in which no data is sent.
+const FINISH_STALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Whether the body of a request is still being sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BodyProgress {
+    Sending,
+    Sent,
+}
+
+/// A request body that reports every frame taken from it.
+struct ProgressBody {
+    inner: reqwest::Body,
+    progress: tokio::sync::watch::Sender<BodyProgress>,
+}
+
+impl http_body::Body for ProgressBody {
+    type Data = <reqwest::Body as http_body::Body>::Data;
+    type Error = ReqwestError;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        let frame = std::pin::Pin::new(&mut self.inner).poll_frame(cx);
+        match &frame {
+            std::task::Poll::Ready(Some(Ok(_))) if !self.inner.is_end_stream() => {
+                self.progress.send_replace(BodyProgress::Sending);
+            }
+            std::task::Poll::Ready(Some(Ok(_))) | std::task::Poll::Ready(None) => {
+                self.progress.send_replace(BodyProgress::Sent);
+            }
+            _ => {}
+        }
+        frame
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+/// Why [`send_until_stalled`] failed.
+#[derive(Debug)]
+enum SendFailure {
+    Request(ReqwestError),
+    /// Nothing was sent for the stall timeout.
+    Stalled(std::time::Duration),
+}
+
+/// Send `request` with `send`, and give up once `stall_timeout` passes
+/// without a frame of the body being sent, connecting included. Once the
+/// body is sent, wait for the answer however long it takes, since the
+/// runner stores the artifacts before it answers.
+async fn send_until_stalled<F, Fut>(
+    send: F,
+    mut request: reqwest::Request,
+    stall_timeout: std::time::Duration,
+) -> Result<Response, SendFailure>
+where
+    F: Fn(reqwest::Request) -> Fut,
+    Fut: std::future::Future<Output = Result<Response, ReqwestError>>,
+{
+    let (progress, mut watch) = tokio::sync::watch::channel(BodyProgress::Sending);
+    let mut sent = match request.body_mut().take() {
+        Some(inner) => {
+            *request.body_mut() = Some(reqwest::Body::wrap(ProgressBody { inner, progress }));
+            false
+        }
+        None => true,
+    };
+    let response = send(request);
+    tokio::pin!(response);
+    loop {
+        tokio::select! {
+            response = &mut response => return response.map_err(SendFailure::Request),
+            changed = tokio::time::timeout(stall_timeout, watch.changed()), if !sent => {
+                match changed {
+                    Err(_) => return Err(SendFailure::Stalled(stall_timeout)),
+                    Ok(Ok(())) => sent = *watch.borrow_and_update() == BodyProgress::Sent,
+                    // The body was dropped, so nothing more is sent.
+                    Ok(Err(_)) => sent = true,
+                }
+            }
+        }
+    }
+}
+
 fn send_error_to_backoff(e: reqwest::Error) -> backoff::Error<UploadFailure> {
     let failure = UploadFailure(format!("Error creating multipart: {}", e));
     // Request errors (connect, timeout, dropped connection) can pass on a retry; others would not.
@@ -483,7 +576,7 @@ where
             .join(&format!("active-runs/{}/finish", run_id))
             .map_err(|e| UploadFailure(format!("Error building finish URL: {}", e)))?;
         log::info!("Uploading results to {}", &finish_url);
-        let builder = client.post(finish_url).timeout(std::time::Duration::from_secs(60));
+        let builder = client.post(finish_url);
         let builder = credentials.set_credentials(builder);
         log::debug!("Uploading results: {}", serde_json::to_string(metadata).unwrap());
         let bundle_info = bundle_results(metadata, output_directory)
@@ -491,9 +584,19 @@ where
             .map_err(|e| {
                 backoff::Error::permanent(UploadFailure(format!("Error creating multipart: {}", e)))
             })?;
-        let response = async { send(builder.multipart(bundle_info.form).build()?).await }
-            .await
+        let request = builder
+            .multipart(bundle_info.form)
+            .build()
             .map_err(send_error_to_backoff)?;
+        let response = send_until_stalled(&send, request, FINISH_STALL_TIMEOUT)
+            .await
+            .map_err(|e| match e {
+                SendFailure::Request(e) => send_error_to_backoff(e),
+                SendFailure::Stalled(timeout) => backoff::Error::transient(UploadFailure(format!(
+                    "Uploading the result made no progress for {:?}",
+                    timeout
+                ))),
+            })?;
 
         match response.status() {
             StatusCode::NOT_FOUND => {
@@ -887,6 +990,167 @@ mod tests {
 
         assert_eq!(err.to_string(), "unknown-run");
         assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    /// A runner app that reads the whole body, waits `answer_after`, then
+    /// answers 200, driven with `oneshot` like [`upload_to_mock`].
+    fn slow_runner(
+        answer_after: std::time::Duration,
+    ) -> impl Fn(
+        reqwest::Request,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Response, ReqwestError>>>,
+    > {
+        let app = Router::new().route(
+            "/finish",
+            post(move |body: axum::body::Bytes| async move {
+                tokio::time::sleep(answer_after).await;
+                body.len().to_string()
+            }),
+        );
+        move |request: reqwest::Request| {
+            let app = app.clone();
+            Box::pin(async move {
+                let request: axum::http::Request<reqwest::Body> = request.try_into()?;
+                let response = app
+                    .oneshot(request.map(axum::body::Body::new))
+                    .await
+                    .unwrap();
+                let (parts, body) = response.into_parts();
+                let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+                Ok(Response::from(axum::http::Response::from_parts(
+                    parts, body,
+                )))
+            })
+        }
+    }
+
+    /// A request whose body yields `chunks` pieces of 1 KiB, one every
+    /// `interval`, then ends; or, with `then_hang`, never ends.
+    fn paced_request(
+        chunks: usize,
+        interval: std::time::Duration,
+        then_hang: bool,
+    ) -> reqwest::Request {
+        use futures::StreamExt;
+        let pieces = futures::stream::iter(0..chunks).then(move |_| async move {
+            tokio::time::sleep(interval).await;
+            Ok::<_, std::io::Error>(vec![b'x'; 1024])
+        });
+        let body = if then_hang {
+            reqwest::Body::wrap_stream(pieces.chain(futures::stream::pending()))
+        } else {
+            reqwest::Body::wrap_stream(pieces)
+        };
+        reqwest::Client::new()
+            .post("http://runner.invalid/finish")
+            .body(body)
+            .build()
+            .unwrap()
+    }
+
+    const STALL: std::time::Duration = std::time::Duration::from_millis(300);
+
+    /// `future`'s output; panic if it takes more than 10 s.
+    async fn within<T>(future: impl std::future::Future<Output = T>) -> T {
+        tokio::time::timeout(std::time::Duration::from_secs(10), future)
+            .await
+            .expect("still running after 10 s")
+    }
+
+    #[tokio::test]
+    async fn send_until_stalled_delivers_upload_that_keeps_moving() {
+        // 12 pieces 100 ms apart: 1.2 s in all, four times the stall timeout.
+        let response = within(send_until_stalled(
+            slow_runner(std::time::Duration::ZERO),
+            paced_request(12, std::time::Duration::from_millis(100), false),
+            STALL,
+        ))
+        .await
+        .expect("an upload that keeps moving is delivered");
+        assert_eq!(response.text().await.unwrap(), (12 * 1024).to_string());
+    }
+
+    #[tokio::test]
+    async fn send_until_stalled_waits_for_slow_answer() {
+        // The whole body goes at once, the runner answers after 1 s.
+        let response = within(send_until_stalled(
+            slow_runner(std::time::Duration::from_secs(1)),
+            paced_request(4, std::time::Duration::ZERO, false),
+            STALL,
+        ))
+        .await
+        .expect("the answer is awaited once the body is sent");
+        assert_eq!(response.text().await.unwrap(), (4 * 1024).to_string());
+    }
+
+    #[tokio::test]
+    async fn send_until_stalled_waits_without_body() {
+        let request = reqwest::Client::new()
+            .post("http://runner.invalid/finish")
+            .build()
+            .unwrap();
+        assert!(request.body().is_none());
+        let response = within(send_until_stalled(
+            slow_runner(std::time::Duration::from_secs(1)),
+            request,
+            STALL,
+        ))
+        .await
+        .expect("a request without a body waits for the answer");
+        assert_eq!(response.text().await.unwrap(), "0");
+    }
+
+    #[tokio::test]
+    async fn send_until_stalled_gives_up_on_stalled_upload() {
+        let started = std::time::Instant::now();
+        let err = within(send_until_stalled(
+            slow_runner(std::time::Duration::ZERO),
+            paced_request(2, std::time::Duration::from_millis(100), true),
+            STALL,
+        ))
+        .await
+        .expect_err("an upload that stops moving fails");
+        assert!(matches!(err, SendFailure::Stalled(timeout) if timeout == STALL));
+        // Two pieces, then one stall timeout, not more.
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn send_until_stalled_gives_up_on_connect() {
+        // A connection that never comes up: nothing of the body is sent.
+        let connecting = reqwest::Client::builder()
+            .connector_layer(tower::layer::layer_fn(|_inner| {
+                tower::service_fn(|_dst| async {
+                    std::future::pending::<()>().await;
+                    Err("unreachable".into())
+                })
+            }))
+            .build()
+            .unwrap();
+        let err = within(send_until_stalled(
+            |request| connecting.execute(request),
+            paced_request(1, std::time::Duration::ZERO, false),
+            STALL,
+        ))
+        .await
+        .expect_err("a request that never starts sending fails");
+        assert!(matches!(err, SendFailure::Stalled(timeout) if timeout == STALL));
+    }
+
+    #[tokio::test]
+    async fn send_until_stalled_passes_request_errors_on() {
+        let refused = |_request: reqwest::Request| async {
+            Err(reqwest::Client::new().get("not a url").build().unwrap_err())
+        };
+        let err = within(send_until_stalled(
+            refused,
+            paced_request(1, std::time::Duration::ZERO, false),
+            STALL,
+        ))
+        .await
+        .expect_err("a request error is passed on");
+        assert!(matches!(err, SendFailure::Request(e) if e.is_builder()));
     }
 
     #[tokio::test]
