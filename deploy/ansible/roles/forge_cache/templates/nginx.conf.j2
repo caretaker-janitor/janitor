@@ -1,0 +1,161 @@
+# Managed by Ansible (roles/forge_cache).
+# Two tiers. The front answers this host's worker containers over TLS,
+# with a certificate from this host's own CA, and keeps answers for
+# forge_cache_valid. What it does not have goes to the limiter, which
+# sends it to the forge within the request's lane (forge_cache_lanes),
+# or answers 429 at once and the front serves a stale copy if it has one.
+# Rootless podman: the container's root is the deploy user.
+user root;
+worker_processes 2;
+pid /tmp/nginx.pid;
+error_log stderr warn;
+
+events {
+    worker_connections 1024;
+}
+
+http {
+    server_tokens off;
+    default_type application/octet-stream;
+    client_max_body_size 0;
+    access_log off;
+    resolver {% for r in forge_cache_resolvers %}{{ '[%s]' % r if ':' in r else r }} {% endfor %}valid=300s ipv6={{ 'off' if janitor_ip_family == 'ipv4' else 'on' }};
+    resolver_timeout 10s;
+    proxy_http_version 1.1;
+    proxy_read_timeout 300s;
+    proxy_send_timeout 300s;
+    proxy_request_buffering off;
+
+    # A line per request from each tier. up: the status of the tier
+    # behind, "-" when this one answered. lane: the limiter's lane. rl:
+    # the forge's API quota left (GitHub's or GitLab's header).
+    map $upstream_http_x_ratelimit_remaining $forge_cache_quota {
+        "" $upstream_http_ratelimit_remaining;
+        default $upstream_http_x_ratelimit_remaining;
+    }
+    log_format forge_cache_front 'front cache=$upstream_cache_status status=$status up=$upstream_status rt=$request_time $host "$request"';
+    log_format forge_cache_limiter 'limiter lane=$forge_cache_lane status=$status up=$upstream_status rl=$forge_cache_quota rt=$request_time $host "$request"';
+
+    # Each request's lane: the first match.
+    map "$host$uri" $forge_cache_lane {
+        default "";
+{% if 'github' in forge_cache_forges %}
+        "~^api\.github\.com/" github_{{ 'api_token' if 'github' in forge_cache_token_files else 'api' }};
+        "~^github\.com/[^/]+/[^/]+/(info/refs|git-upload-pack)$" github_git;
+        "~^github\.com/[^/]+/[^/]+/(archive/|tags/?$|releases(/|$))" github_downloads;
+        "~^codeload\.github\.com/" github_downloads;
+        "~^(github\.com|raw\.githubusercontent\.com)/" github_web;
+{% endif %}
+{% if 'gitlab' in forge_cache_forges %}
+        "~^gitlab\.com/api/v4/" gitlab_{{ 'api_token' if 'gitlab' in forge_cache_token_files else 'api' }};
+        "~^gitlab\.com/.+/(info/refs|git-upload-pack)$" gitlab_git;
+        "~^gitlab\.com/.+/-/(archive/|tags/?$|releases(/|$))" gitlab_downloads;
+        "~^gitlab\.com/" gitlab_web;
+{% endif %}
+    }
+
+    # One zone per lane. A request counts only in its own lane's zone.
+{% for forge in forge_cache_forges %}
+{% for lane, limit in forge_cache_lanes[forge].items() %}
+    map $forge_cache_lane $forge_cache_key_{{ forge }}_{{ lane }} {
+        {{ forge }}_{{ lane }} all;
+        default "";
+    }
+    limit_req_zone $forge_cache_key_{{ forge }}_{{ lane }} zone={{ forge }}_{{ lane }}:1m rate={{ limit.rate }};
+{% endfor %}
+{% endfor %}
+    limit_req_status 429;
+    limit_req_log_level warn;
+
+    # GitHub's API without a token also waits for an even minute.
+    map "$forge_cache_lane:$time_iso8601" $forge_cache_closed {
+        "~^github_api:.*T\d\d:\d[13579]:" 1;
+        default 0;
+    }
+
+    # git refs are always fetched again.
+    map $forge_cache_lane $forge_cache_skip {
+        "~_git$" 1;
+        default "";
+    }
+
+    # $forge_cache_authorization and $forge_cache_private_token: the
+    # client's header, or the forge's token on its API lane.
+    include /etc/nginx/forge-cache-private/forge-tokens.conf;
+
+    proxy_cache_path /var/cache/nginx/forge-cache levels=1:2 keys_zone=forge_cache:64m max_size={{ forge_cache_max_size }} inactive=7d use_temp_path=off;
+
+    # ---- front ----
+    server {
+        listen 127.0.0.1:{{ forge_cache_port }} ssl default_server;
+        ssl_certificate /etc/nginx/forge-cache-private/server-chain.crt;
+        ssl_certificate_key /etc/nginx/forge-cache-private/server.key;
+        access_log /dev/stdout forge_cache_front;
+        return 421;
+    }
+
+    server {
+        listen 127.0.0.1:{{ forge_cache_port }} ssl;
+        server_name {{ forge_cache_names | join(' ') }};
+        ssl_certificate /etc/nginx/forge-cache-private/server-chain.crt;
+        ssl_certificate_key /etc/nginx/forge-cache-private/server.key;
+        access_log /dev/stdout forge_cache_front;
+
+        proxy_cache forge_cache;
+        proxy_cache_key "$host$request_uri $http_accept";
+        proxy_cache_methods GET HEAD;
+        proxy_cache_valid 200 203 301 302 307 308 404 410 {{ forge_cache_valid }};
+        proxy_cache_lock on;
+        proxy_cache_lock_timeout 60s;
+        proxy_cache_lock_age 60s;
+        proxy_cache_use_stale error timeout updating http_403 http_429 http_500 http_502 http_503 http_504;
+        proxy_ignore_headers Cache-Control Expires Set-Cookie Vary X-Accel-Expires X-Accel-Redirect X-Accel-Limit-Rate X-Accel-Buffering X-Accel-Charset;
+        proxy_hide_header Set-Cookie;
+        # Nothing a client fetched with its own credentials.
+        proxy_cache_bypass $http_authorization $http_private_token $forge_cache_skip;
+        proxy_no_cache $http_authorization $http_private_token $forge_cache_skip;
+
+        location / {
+            proxy_pass http://unix:/tmp/forge-cache-limiter.sock;
+            proxy_set_header Host $host;
+            proxy_set_header Connection "";
+            # Uncompressed, so that one copy serves every client.
+            proxy_set_header Accept-Encoding "";
+        }
+    }
+
+    # ---- limiter ----
+    server {
+        listen unix:/tmp/forge-cache-limiter.sock;
+        access_log /dev/stdout forge_cache_limiter;
+        error_page 429 @cap;
+
+        location @cap {
+            default_type text/plain;
+            add_header Retry-After 60 always;
+            return 429 "forge cache: rate cap reached, try again later\n";
+        }
+
+        location / {
+            if ($forge_cache_closed) {
+                return 429;
+            }
+{% for forge in forge_cache_forges %}
+{% for lane, limit in forge_cache_lanes[forge].items() %}
+            limit_req zone={{ forge }}_{{ lane }} burst={{ limit.burst }} nodelay;
+{% endfor %}
+{% endfor %}
+            proxy_pass https://$host$request_uri;
+            proxy_set_header Host $host;
+            proxy_set_header Connection "";
+            proxy_set_header Authorization $forge_cache_authorization;
+            proxy_set_header PRIVATE-TOKEN $forge_cache_private_token;
+            proxy_ssl_server_name on;
+            proxy_ssl_name $host;
+            proxy_ssl_verify on;
+            proxy_ssl_verify_depth 4;
+            proxy_ssl_trusted_certificate /etc/ssl/certs/ca-certificates.crt;
+            proxy_redirect off;
+        }
+    }
+}

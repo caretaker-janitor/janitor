@@ -1,0 +1,14 @@
+# Managed by Ansible (roles/forge_cache). It holds the forge API tokens:
+# never print it, or the output of nginx -T.
+map $forge_cache_lane $forge_cache_authorization {
+    default $http_authorization;
+{% if 'github' in forge_cache_token_files %}
+    github_api_token "Bearer {{ lookup('file', forge_cache_token_files.github) | trim }}";
+{% endif %}
+}
+map $forge_cache_lane $forge_cache_private_token {
+    default $http_private_token;
+{% if 'gitlab' in forge_cache_token_files %}
+    gitlab_api_token "{{ lookup('file', forge_cache_token_files.gitlab) | trim }}";
+{% endif %}
+}

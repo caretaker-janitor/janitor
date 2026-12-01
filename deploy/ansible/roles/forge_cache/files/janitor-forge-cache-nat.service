@@ -1,0 +1,21 @@
+# Managed by Ansible (roles/forge_cache).
+[Unit]
+Description=nftables table janitor_forge_cache: the worker containers' way to the forge cache
+Wants=network-pre.target
+Before=network-pre.target shutdown.target
+# nftables.service loads the whole ruleset: follow its restart and reload.
+After=nftables.service
+PartOf=nftables.service
+ReloadPropagatedFrom=nftables.service
+Conflicts=shutdown.target
+DefaultDependencies=no
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/janitor-forge-cache.nft
+ExecReload=/usr/sbin/nft -f /etc/janitor-forge-cache.nft
+ExecStop=-/usr/sbin/nft delete table ip janitor_forge_cache
+
+[Install]
+WantedBy=sysinit.target

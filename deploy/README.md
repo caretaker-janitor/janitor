@@ -72,6 +72,33 @@ Caddy (`janitor_runner_vcs_location`, by default `janitor_external_url`),
 so a worker on another host can open it. The other services use the
 stores' loopback ports.
 
+## Caching GitHub for the workers
+
+GitHub answers 60 API requests an hour per address without a token,
+and every worker behind one address shares them. With
+`enable_forge_cache: true`, each worker host runs nginx between its
+worker containers and GitHub (and gitlab.com with
+`forge_cache_forges: [github, gitlab]`). It caches answers and keeps
+the requests it sends each forge under the rates in
+`forge_cache_lanes`. The worker containers resolve the forges' names to
+it and trust a CA the host makes, which may only sign for the forges'
+domains.
+
+A token raises GitHub's API limit to 5,000 requests an hour. Keep it in
+a file outside the repository and name the file in
+`forge_cache_token_files`, for example
+`{github: /home/you/secrets/github-forge-cache.token}`, then run the
+playbook again. `group_vars/all.yml` says which token to make.
+
+The cache logs a line per request. To count those it sent upstream, by
+lane and status, as `ansible_user` on a worker host:
+
+```
+podman logs --since 1h janitor-forge-cache 2>&1 | awk '$1 == "limiter" { print $2, $3 }' | sort | uniq -c
+```
+
+The `rl=` field is the forge's API quota left.
+
 ## Checking it
 
 As `ansible_user` on the host:

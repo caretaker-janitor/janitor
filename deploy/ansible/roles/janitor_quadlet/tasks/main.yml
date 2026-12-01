@@ -142,7 +142,9 @@
          + (janitor_services | intersect(['runner']) if janitor_runner_conf is changed else [])
          + (janitor_worker_instances | list if janitor_worker_credentials is changed else [])
          + (janitor_units | intersect(janitor_worker_instances | list + ['runner'])
-            if control_cert_trust is changed else []) }}
+            if control_cert_trust is changed else [])
+         + (janitor_units | intersect(janitor_worker_instances | list)
+            if forge_cache_ca_changed | default(false) | bool else []) }}
   loop: "{{ janitor_units }}"
 
 - name: Wait for each service's health route

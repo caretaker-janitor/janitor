@@ -1,0 +1,24 @@
+# Managed by Ansible (roles/forge_cache).
+[Unit]
+Description=Janitor forge cache for the worker containers
+
+[Container]
+Image={{ forge_cache_image }}
+ContainerName=janitor-forge-cache
+Network=host
+Entrypoint=nginx
+Exec=-c /etc/nginx/forge-cache/nginx.conf -g "daemon off;"
+# Directories, so that a reload reads the new files.
+Volume={{ forge_cache_dir }}/conf:/etc/nginx/forge-cache:ro
+Volume={{ forge_cache_dir }}/private:/etc/nginx/forge-cache-private:ro
+Volume={{ forge_cache_dir }}/cache:/var/cache/nginx/forge-cache:rw
+# One line per request: podman logs janitor-forge-cache.
+LogDriver=journald
+
+[Service]
+ExecReload=/usr/bin/podman kill --signal HUP janitor-forge-cache
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

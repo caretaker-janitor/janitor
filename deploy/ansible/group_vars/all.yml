@@ -194,6 +194,62 @@ janitor_worker_image: localhost/janitor-worker-custom:latest
 # "Name <email>" in the changelog entry each build adds.
 janitor_worker_maintainer: "Janitor Bot <noreply@{{ janitor_domain }}>"
 
+# Optional: a caching proxy between each worker host's worker containers
+# and the forges (roles/forge_cache). GitHub answers 60 API requests an
+# hour per address without a token, shared by every worker behind it.
+# The proxy keeps answers for forge_cache_valid, except git refs, and
+# sends each forge at most the rates in forge_cache_lanes. Above them it
+# answers with a stale copy if it has one, or 429.
+enable_forge_cache: false
+# github, gitlab (gitlab.com) or both.
+forge_cache_forges: [github]
+# Per forge and lane, nginx's limit_req rate and burst for the requests
+# sent upstream, counted over every worker on the host. Set the whole
+# dict to change one. Divide them by the number of worker hosts that
+# share an address.
+#   api        the API without a token. GitHub's also waits for an even
+#              minute, so 1r/m is at most 30 an hour.
+#   api_token  the API with the forge's token (forge_cache_token_files)
+#   git        git over HTTP
+#   downloads  release tarballs, tag and release pages
+#   web        everything else
+forge_cache_lanes:
+  github:
+    api: {rate: 1r/m, burst: 1}
+    api_token: {rate: 60r/m, burst: 30}
+    git: {rate: 60r/m, burst: 30}
+    downloads: {rate: 60r/m, burst: 30}
+    web: {rate: 6r/m, burst: 6}
+  gitlab:
+    api: {rate: 6r/m, burst: 6}
+    api_token: {rate: 60r/m, burst: 30}
+    git: {rate: 60r/m, burst: 30}
+    downloads: {rate: 60r/m, burst: 30}
+    web: {rate: 6r/m, burst: 6}
+# Optional API tokens: {forge: a file on the Ansible controller that
+# holds the token}. The proxy sends it on that forge's API only
+# (api.github.com, gitlab.com/api/v4/) and serves what it fetched with
+# it to every worker, so give it no access to private data: a GitHub
+# fine-grained token with public repositories read-only and no
+# permissions (5,000 requests an hour), or a GitLab token with read_api.
+forge_cache_token_files: {}
+forge_cache_valid: 6h
+forge_cache_max_size: 5g
+forge_cache_dir: "{{ janitor_home }}/forge-cache"
+forge_cache_image: docker.io/library/nginx:stable
+# The DNS servers nginx looks the forges up with.
+forge_cache_resolvers: "{{ ansible_facts.dns.nameservers }}"
+# The worker containers resolve the forges' names to this loopback
+# address, and an nftables rule sends its port 443 to the proxy on
+# forge_cache_port.
+forge_cache_address: 127.0.0.44
+forge_cache_port: 9443
+# The names the proxy answers for. Its CA may sign only for their domains.
+forge_cache_names: >-
+  {{ (['api.github.com', 'github.com', 'codeload.github.com', 'raw.githubusercontent.com']
+      if 'github' in forge_cache_forges else [])
+     + (['gitlab.com'] if 'gitlab' in forge_cache_forges else []) }}
+
 # Health routes the playbook waits for after starting each service.
 janitor_health_urls:
   git_store: "http://{{ janitor_loopback }}:9923/health"

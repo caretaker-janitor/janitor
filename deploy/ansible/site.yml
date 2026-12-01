@@ -113,6 +113,31 @@
       vars:
         passwords: "{{ janitor_workers | map(attribute='password') | map('string') | list }}"
 
+    - name: Check the forge cache's forges, address and token files
+      ansible.builtin.assert:
+        that:
+          - forge_cache_forges | length > 0
+          - forge_cache_forges | difference(['github', 'gitlab']) | length == 0
+          - forge_cache_token_files.keys() | difference(forge_cache_forges) | length == 0
+          - forge_cache_address is match('^127[.]') and forge_cache_address != '127.0.0.1'
+        fail_msg: >-
+          forge_cache_forges may name github and gitlab,
+          forge_cache_token_files only those, and forge_cache_address must
+          be a loopback address other than 127.0.0.1.
+        quiet: true
+      when: enable_forge_cache | bool
+
+    - name: Check each forge API token file holds one token
+      ansible.builtin.assert:
+        that:
+          - lookup('file', item.value) | trim is match('^[A-Za-z0-9_.-]{8,256}$')
+        fail_msg: "{{ item.value }} must hold one token: 8 to 256 letters, digits, _ . or -."
+        quiet: true
+      loop: "{{ forge_cache_token_files | dict2items }}"
+      loop_control:
+        label: "{{ item.key }}"
+      when: enable_forge_cache | bool
+
 - name: Deploy the Janitor control services
   hosts: control
   become: true
@@ -125,6 +150,8 @@
     - caddy
     - { role: archive_signing_key, when: "'archive' in janitor_services" }
     - janitor_config
+    # Only on a host that is also a worker.
+    - forge_cache
     - janitor_quadlet
 
 - name: Deploy the Janitor workers (the control play already covers a host in both groups)
@@ -136,4 +163,5 @@
     - worker_firewall
     - janitor_source
     - janitor_config
+    - forge_cache
     - janitor_quadlet

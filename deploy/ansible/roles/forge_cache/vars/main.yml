@@ -1,0 +1,6 @@
+---
+forge_cache_wanted: "{{ enable_forge_cache | bool and 'worker' in janitor_services }}"
+# The domains its CA may sign for: the last two labels of each name.
+forge_cache_ca_domains: "{{ forge_cache_names | map('regex_replace', '^(.*[.])?([^.]+[.][^.]+)$', '\\2') | unique | list }}"
+forge_cache_unit_dir: "/home/{{ ansible_user }}/.config/containers/systemd"
+forge_cache_runtime_dir: "/run/user/{{ ansible_facts.getent_passwd[ansible_user][1] }}"

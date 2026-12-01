@@ -22,9 +22,16 @@ Environment=LANG=C.UTF-8
 # The login is read from a file, so it is not in the environment of builds.
 Volume={{ janitor_home }}/worker-credentials.json:/etc/janitor/worker-credentials.json:ro
 Volume={{ janitor_breezy_dir }}/worker:/root/.config/breezy:ro
-{% if caddy_self_signed | default(false) | bool %}
-# The host's CA bundle, which holds the control host's self-signed certificate.
+{% if caddy_self_signed | default(false) | bool or enable_forge_cache | bool %}
+# The host's CA bundle, which holds the control host's self-signed
+# certificate or the forge cache's CA.
 Volume=/etc/ssl/certs/ca-certificates.crt:/etc/ssl/certs/ca-certificates.crt:ro
+{% endif %}
+{% if enable_forge_cache | bool %}
+# The forges' names lead to the forge cache (roles/forge_cache).
+{% for name in forge_cache_names %}
+AddHost={{ name }}:{{ forge_cache_address }}
+{% endfor %}
 {% endif %}
 # The build images survive a container restart.
 Volume={{ janitor_home }}/data/sbuild:/root/.cache/sbuild:rw

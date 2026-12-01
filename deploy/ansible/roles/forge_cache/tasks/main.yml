@@ -1,0 +1,234 @@
+---
+# enable_forge_cache: nginx between this host's worker containers and
+# the forges. The worker containers resolve the forges' names to
+# forge_cache_address, an nftables rule sends its port 443 to nginx, and
+# they trust the CA made here through the host's CA bundle.
+- name: Set up the forge cache
+  when: forge_cache_wanted | bool
+  block:
+    - name: Create the forge cache's directories
+      ansible.builtin.file:
+        path: "{{ forge_cache_dir }}/{{ item.path }}"
+        state: directory
+        owner: "{{ ansible_user }}"
+        mode: "{{ item.mode }}"
+      loop:
+        - {path: "", mode: "0755"}
+        - {path: conf, mode: "0755"}
+        - {path: private, mode: "0700"}
+        - {path: cache, mode: "0700"}
+
+    - name: Make the forge cache's CA and server certificate
+      # The CA may sign only for the forges' domains. Its key stays in
+      # forge_cache_dir/ca, readable by root only.
+      ansible.builtin.script:
+        cmd: >-
+          forge-cache-certs.sh {{ forge_cache_dir | quote }} {{ ansible_user | quote }}
+          {{ forge_cache_names | map('regex_replace', '^', 'DNS:') | join(',') | quote }}
+          {{ forge_cache_ca_domains | map('regex_replace', '^', 'permitted;DNS:') | join(',') | quote }}
+      register: forge_cache_certs
+      changed_when: "'CHANGED' in forge_cache_certs.stdout"
+
+    - name: Trust the forge cache's CA on this host
+      # The worker containers mount the host's CA bundle.
+      ansible.builtin.copy:
+        src: "{{ forge_cache_dir }}/ca/ca.crt"
+        remote_src: true
+        dest: /usr/local/share/ca-certificates/janitor-forge-cache.crt
+        owner: root
+        group: root
+        mode: "0644"
+      register: forge_cache_ca_trust
+      notify: Update the host's CA bundle for the forge cache
+
+    - name: Write the forge API tokens for nginx
+      ansible.builtin.template:
+        src: forge-tokens.conf.j2
+        dest: "{{ forge_cache_dir }}/private/forge-tokens.conf"
+        owner: "{{ ansible_user }}"
+        mode: "0600"
+      register: forge_cache_tokens
+      no_log: true
+
+    - name: Write the forge cache's nginx config
+      become: true
+      become_user: "{{ ansible_user }}"
+      environment:
+        XDG_RUNTIME_DIR: "{{ forge_cache_runtime_dir }}"
+      ansible.builtin.template:
+        src: nginx.conf.j2
+        dest: "{{ forge_cache_dir }}/conf/nginx.conf"
+        mode: "0644"
+        validate: >-
+          podman run --rm --network none --entrypoint nginx
+          -v %s:/etc/nginx/forge-cache/nginx.conf:ro
+          -v {{ forge_cache_dir }}/private:/etc/nginx/forge-cache-private:ro
+          {{ forge_cache_image }} -t -q -c /etc/nginx/forge-cache/nginx.conf
+      register: forge_cache_conf
+
+    - name: Create the quadlet unit directory
+      ansible.builtin.file:
+        path: "{{ forge_cache_unit_dir }}"
+        state: directory
+        owner: "{{ ansible_user }}"
+        mode: "0755"
+
+    - name: Deploy the forge cache's quadlet unit
+      ansible.builtin.template:
+        src: forge-cache.container.j2
+        dest: "{{ forge_cache_unit_dir }}/janitor-forge-cache.container"
+        owner: "{{ ansible_user }}"
+        mode: "0644"
+      register: forge_cache_unit
+
+    - name: Start the forge cache, restarted for a new unit, reloaded for new files
+      become: true
+      become_user: "{{ ansible_user }}"
+      environment:
+        XDG_RUNTIME_DIR: "{{ forge_cache_runtime_dir }}"
+      ansible.builtin.systemd:
+        name: janitor-forge-cache.service
+        scope: user
+        daemon_reload: "{{ forge_cache_unit is changed }}"
+        state: >-
+          {{ 'restarted' if forge_cache_unit is changed
+             else 'reloaded' if forge_cache_conf is changed or forge_cache_tokens is changed or forge_cache_certs is changed
+             else 'started' }}
+
+    - name: Install nftables
+      ansible.builtin.apt:
+        name: nftables
+        state: present
+
+    - name: Write the nftables table that leads forge_cache_address to the forge cache
+      ansible.builtin.template:
+        src: janitor-forge-cache.nft.j2
+        dest: /etc/janitor-forge-cache.nft
+        mode: "0644"
+        validate: nft -c -f %s
+      register: forge_cache_nat_rules
+
+    - name: Install the unit that loads the table
+      ansible.builtin.copy:
+        src: janitor-forge-cache-nat.service
+        dest: /etc/systemd/system/janitor-forge-cache-nat.service
+        mode: "0644"
+      register: forge_cache_nat_unit
+
+    - name: Make the directory for nftables.service's drop-ins
+      ansible.builtin.file:
+        path: /etc/systemd/system/nftables.service.d
+        state: directory
+        mode: "0755"
+
+    - name: Load the table again whenever nftables.service starts
+      ansible.builtin.copy:
+        src: nftables-janitor-forge-cache.conf
+        dest: /etc/systemd/system/nftables.service.d/janitor-forge-cache.conf
+        mode: "0644"
+      register: forge_cache_nat_dropin
+
+    - name: Check that the forge cache's table is loaded
+      ansible.builtin.command:
+        cmd: nft list table ip janitor_forge_cache
+      register: forge_cache_nat_table
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Load the forge cache's table, now and at boot
+      ansible.builtin.systemd:
+        name: janitor-forge-cache-nat.service
+        daemon_reload: "{{ forge_cache_nat_unit is changed or forge_cache_nat_dropin is changed }}"
+        enabled: true
+        # Reloading replaces the table in one step.
+        state: >-
+          {{ 'reloaded' if forge_cache_nat_rules is changed or forge_cache_nat_unit is changed
+             or forge_cache_nat_table.rc != 0 else 'started' }}
+
+    - name: Check that the forge cache answers on forge_cache_address with a certificate its CA signed
+      # A TLS handshake only, nothing is sent to the forge.
+      ansible.builtin.command:
+        cmd: >-
+          openssl s_client -brief -connect {{ forge_cache_address }}:443
+          -servername {{ forge_cache_names | first }} -verify_hostname {{ forge_cache_names | first }}
+          -verify_return_error -CAfile {{ forge_cache_dir }}/ca/ca.crt
+        stdin: ""
+      register: forge_cache_handshake
+      until: forge_cache_handshake.rc == 0
+      retries: 10
+      delay: 3
+      changed_when: false
+
+    - name: Note whether the CA bundle changed, for the worker containers
+      ansible.builtin.set_fact:
+        forge_cache_ca_changed: "{{ forge_cache_ca_trust is changed }}"
+
+- name: Remove the forge cache
+  when: not forge_cache_wanted | bool
+  block:
+    - name: Check for the forge cache's units
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      loop:
+        - "{{ forge_cache_unit_dir }}/janitor-forge-cache.container"
+        - /etc/systemd/system/janitor-forge-cache-nat.service
+      register: forge_cache_unit_files
+
+    - name: Stop the forge cache
+      become: true
+      become_user: "{{ ansible_user }}"
+      environment:
+        XDG_RUNTIME_DIR: "{{ forge_cache_runtime_dir }}"
+      ansible.builtin.systemd:
+        name: janitor-forge-cache.service
+        scope: user
+        state: stopped
+      when: forge_cache_unit_files.results[0].stat.exists
+
+    - name: Stop the forge cache's table, which deletes it
+      ansible.builtin.systemd:
+        name: janitor-forge-cache-nat.service
+        enabled: false
+        state: stopped
+      when: forge_cache_unit_files.results[1].stat.exists
+
+    - name: Stop trusting the forge cache's CA
+      ansible.builtin.file:
+        path: /usr/local/share/ca-certificates/janitor-forge-cache.crt
+        state: absent
+      register: forge_cache_ca_untrust
+      notify: Update the host's CA bundle for the forge cache
+
+    - name: Remove the forge cache's files
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - "{{ forge_cache_unit_dir }}/janitor-forge-cache.container"
+        - /etc/systemd/system/janitor-forge-cache-nat.service
+        - /etc/systemd/system/nftables.service.d/janitor-forge-cache.conf
+        - /etc/janitor-forge-cache.nft
+        - "{{ forge_cache_dir }}"
+
+    - name: Make systemd forget the removed units
+      ansible.builtin.systemd:
+        daemon_reload: true
+      when: forge_cache_unit_files.results | selectattr('stat.exists') | list | length > 0
+
+    - name: Make the user's systemd forget the forge cache's unit
+      become: true
+      become_user: "{{ ansible_user }}"
+      environment:
+        XDG_RUNTIME_DIR: "{{ forge_cache_runtime_dir }}"
+      ansible.builtin.systemd:
+        scope: user
+        daemon_reload: true
+      when: forge_cache_unit_files.results[0].stat.exists
+
+    - name: Note whether the CA bundle changed, for the worker containers
+      ansible.builtin.set_fact:
+        forge_cache_ca_changed: "{{ forge_cache_ca_untrust is changed }}"
+
+- name: Update the CA bundle before the worker containers start
+  ansible.builtin.meta: flush_handlers

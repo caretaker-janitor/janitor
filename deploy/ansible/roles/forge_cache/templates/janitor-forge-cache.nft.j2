@@ -1,0 +1,13 @@
+#!/usr/sbin/nft -f
+# Managed by Ansible (roles/forge_cache). Only this table is replaced.
+# The worker containers resolve the forges' names to
+# {{ forge_cache_address }}: its port 443 leads to the forge cache.
+table ip janitor_forge_cache
+delete table ip janitor_forge_cache
+
+table ip janitor_forge_cache {
+	chain output {
+		type nat hook output priority dstnat; policy accept;
+		ip daddr {{ forge_cache_address }} tcp dport 443 dnat to 127.0.0.1:{{ forge_cache_port }}
+	}
+}
