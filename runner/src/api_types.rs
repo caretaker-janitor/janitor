@@ -139,6 +139,15 @@ pub struct ActiveRunResponse {
     pub instigated_context: Option<serde_json::Value>,
     /// Run this run resumes from.
     pub resume_from: Option<RunId>,
+    /// Time of the last keepalive, in RFC 3339 format. Only set by
+    /// `/status`, and null when no keepalive was recorded.
+    #[serde(rename = "last-keepalive")]
+    pub last_keepalive: Option<String>,
+    /// Seconds since the last keepalive. Only set by `/status`.
+    pub keepalive_age: Option<f64>,
+    /// Whether the last keepalive is older than the run timeout. Only
+    /// set by `/status`.
+    pub mia: Option<bool>,
 }
 
 /// Response for `GET /status`.

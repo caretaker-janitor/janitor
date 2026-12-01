@@ -930,6 +930,103 @@ async fn get_status_returns_python_shape() {
     );
 }
 
+/// `GET /status` reports each active run's last keepalive, its age in
+/// seconds and whether it is older than the run timeout (60 minutes in
+/// the test state), as the Python runner did. Other endpoints leave the
+/// three fields null.
+#[tokio::test]
+async fn get_status_reports_keepalives() {
+    let Some((app, state)) = setup().await else {
+        eprintln!("skipping: no test resources");
+        return;
+    };
+
+    let run = |id: &str| ActiveRun {
+        worker_name: "worker-1".to_string(),
+        worker_link: None,
+        queue_id: 1,
+        log_id: janitor_types::RunId::new(id).unwrap(),
+        start_time: Utc::now() - chrono::Duration::hours(2),
+        finish_time: None,
+        estimated_duration: None,
+        campaign: janitor_types::Campaign::new("test-campaign").unwrap(),
+        change_set: None,
+        command: "true".to_string(),
+        codebase: janitor_types::CodebaseName::new("keepalive-cb").unwrap(),
+        backchannel: Backchannel::None {},
+        vcs_info: VcsInfo::default(),
+        instigated_context: None,
+        resume_from: None,
+    };
+    // Storing a run records its first keepalive.
+    let stored = Utc::now();
+    state.active_runs.store(run("ka-fresh")).await;
+    let ages = [("ka-inside", 59), ("ka-outside", 61)];
+    for (id, minutes) in ages {
+        state.active_runs.store(run(id)).await;
+        state
+            .active_runs
+            .record_keepalive(
+                &janitor_types::RunId::new(id).unwrap(),
+                stored - chrono::Duration::minutes(minutes),
+            )
+            .await
+            .unwrap();
+    }
+
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("/status")
+        .body(Body::empty())
+        .unwrap();
+    let response = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = get_body(response).await;
+    let entry = |id: &str| {
+        body["processing"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["id"] == id)
+            .unwrap_or_else(|| panic!("{} not in {}", id, body))
+            .clone()
+    };
+
+    let fresh = entry("ka-fresh");
+    let last_keepalive =
+        chrono::DateTime::parse_from_rfc3339(fresh["last-keepalive"].as_str().unwrap()).unwrap();
+    assert!(
+        (last_keepalive.with_timezone(&Utc) - stored)
+            .num_seconds()
+            .abs()
+            <= 5
+    );
+    let age = fresh["keepalive_age"].as_f64().unwrap();
+    assert!((0.0..60.0).contains(&age), "{}", fresh);
+    assert_eq!(fresh["mia"], json!(false));
+
+    let inside = entry("ka-inside");
+    let age = inside["keepalive_age"].as_f64().unwrap();
+    assert!((59.0 * 60.0..60.0 * 60.0).contains(&age), "{}", inside);
+    assert_eq!(inside["mia"], json!(false));
+
+    let outside = entry("ka-outside");
+    assert!(outside["keepalive_age"].as_f64().unwrap() >= 61.0 * 60.0);
+    assert_eq!(outside["mia"], json!(true));
+
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("/active-runs/ka-fresh")
+        .body(Body::empty())
+        .unwrap();
+    let response = app.oneshot(req).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = get_body(response).await;
+    assert_eq!(body["last-keepalive"], Value::Null);
+    assert_eq!(body["keepalive_age"], Value::Null);
+    assert_eq!(body["mia"], Value::Null);
+}
+
 /// `GET /queue` returns the entries currently in the queue table.
 #[tokio::test]
 async fn get_queue_returns_scheduled_entries() {

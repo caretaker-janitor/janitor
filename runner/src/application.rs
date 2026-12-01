@@ -368,6 +368,7 @@ impl ApplicationBuilder {
             public_vcs_managers: Arc::new(public_vcs_managers),
             public_dep_server_url: self.public_dep_server_url,
             avoid_hosts: self.avoid_hosts,
+            run_timeout_minutes: self.run_timeout_minutes,
             redirect_artifact_downloads: self.redirect_artifact_downloads,
         });
 

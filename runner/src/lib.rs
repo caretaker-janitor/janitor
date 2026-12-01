@@ -809,6 +809,9 @@ impl ActiveRun {
             backchannel: self.backchannel.to_json(),
             instigated_context: self.instigated_context.clone(),
             resume_from: self.resume_from.clone(),
+            last_keepalive: None,
+            keepalive_age: None,
+            mia: None,
         }
     }
 
@@ -1648,6 +1651,9 @@ pub struct AppState {
     /// Hosts to avoid when assigning work -- supplied via
     /// `--avoid-host`.
     pub avoid_hosts: Vec<String>,
+    /// Minutes without a keepalive after which the watchdog aborts a
+    /// run -- supplied via `--run-timeout`.
+    pub run_timeout_minutes: u64,
     /// Whether to redirect artifact downloads to the artifact store's
     /// public URL, when it is an http(s) one -- supplied via
     /// `--redirect-artifact-downloads`.

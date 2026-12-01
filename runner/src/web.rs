@@ -537,22 +537,34 @@ async fn schedule(
 /// `GET /status` -- return the live status of the queue processor as
 /// `{processing: [...], avoid_hosts: [...], rate_limit_hosts: {...}}`.
 ///
-/// `processing` is the list of currently-active runs. We don't track per-run keepalive
-/// timestamps, so no keepalive_age / mia / last-keepalive fields are
-/// included.
+/// `processing` is the list of currently-active runs, each with the
+/// time of its last keepalive, the age of that keepalive in seconds and
+/// whether it is older than the run timeout (`mia`), like the Python
+/// runner. The three are null for a run without a recorded keepalive.
 #[utoipa::path(
     get,
     path = "/status",
     responses((status = 200, description = "Queue processor status", body = StatusResponse))
 )]
 async fn status(State(state): State<Arc<AppState>>) -> Json<StatusResponse> {
-    let processing: Vec<ActiveRunResponse> = state
-        .active_runs
-        .list()
-        .await
-        .iter()
-        .map(ActiveRun::to_response)
-        .collect();
+    let now = Utc::now();
+    let mut processing: Vec<ActiveRunResponse> = Vec::new();
+    for run in state.active_runs.list().await {
+        let mut response = run.to_response();
+        match state.active_runs.last_keepalive(&run.log_id).await {
+            Ok(Some(last_keepalive)) => {
+                let age = (now - last_keepalive).num_milliseconds() as f64 / 1000.0;
+                response.last_keepalive = Some(last_keepalive.to_rfc3339());
+                response.keepalive_age = Some(age);
+                response.mia = Some(age > (state.run_timeout_minutes * 60) as f64);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                log::warn!("status: failed to read keepalive of {}: {}", run.log_id, e);
+            }
+        }
+        processing.push(response);
+    }
 
     // Rate-limited hosts come from Redis; emit an ISO-8601 timestamp
     // per host so downstream tooling can compare to `now()`.

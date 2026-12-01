@@ -261,6 +261,7 @@ fn assemble_app_state(
         public_vcs_managers: Arc::new(public_vcs_managers),
         public_dep_server_url: None,
         avoid_hosts: Vec::new(),
+        run_timeout_minutes: 60,
         redirect_artifact_downloads,
     })
 }
