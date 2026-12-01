@@ -15,7 +15,13 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 
-from janitor import splitout_env
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.request import urlopen
+
+from breezy.transport import get_transport_from_url
+
+from janitor import set_user_agent, splitout_env, version_string
 
 
 def test_splitout_env():
@@ -29,3 +35,38 @@ def test_splitout_env():
         {"PATH": "/bin", "FOO": "bar"},
         "ls -l",
     )
+
+
+def test_set_user_agent():
+    seen = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen.append(self.headers.get("User-Agent"))
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+        def log_message(self, format, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever)
+    thread.start()
+    url = f"http://127.0.0.1:{server.server_address[1]}/"
+    try:
+        set_user_agent("janitor-test/1.2.3")
+        assert get_transport_from_url(url).get_bytes("file") == b"ok"
+        with urlopen(url + "file") as response:
+            assert response.read() == b"ok"
+        set_user_agent(None)
+        assert get_transport_from_url(url).get_bytes("file") == b"ok"
+        with urlopen(url + "file") as response:
+            assert response.read() == b"ok"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+    default = f"janitor/{version_string}"
+    assert seen == ["janitor-test/1.2.3", "janitor-test/1.2.3", default, default]

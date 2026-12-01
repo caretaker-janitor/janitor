@@ -71,11 +71,14 @@ pub fn service_user_agent(service_name: &str) -> String {
 
 /// Override the User-Agent used by Python-backed HTTP clients.
 ///
-/// Mirrors `py/janitor/__init__.set_user_agent`: rebinds
-/// `breezy.transport.http.default_user_agent` and installs an
-/// `urllib.request` opener whose default headers carry the value. The
-/// Rust ArtifactManager implementations that shell out to breezy (via
-/// breezyshim) pick this up transparently.
+/// Mirrors `py/janitor/__init__.set_user_agent`. Breezy 3.4 sends its HTTP
+/// requests through dromedary and takes the value through
+/// `breezy.transport.set_user_agent`. Breezy 3.3 has no such function, so
+/// the value goes into `breezy.transport.http.default_user_agent` and the
+/// default headers of its urllib handler. Either way an `urllib.request`
+/// opener with the same header is installed. The Rust ArtifactManager
+/// implementations that shell out to breezy (via breezyshim) pick this up
+/// transparently.
 ///
 /// `None` restores the default `janitor/{version}` string.
 pub fn set_user_agent(user_agent: Option<&str>) -> pyo3::PyResult<()> {
@@ -87,22 +90,27 @@ pub fn set_user_agent(user_agent: Option<&str>) -> pyo3::PyResult<()> {
         .unwrap_or_else(default_user_agent);
 
     Python::attach(|py| {
-        let http = py.import("breezy.transport.http")?;
-        let make_default = PyModule::from_code(
-            py,
-            std::ffi::CString::new("def make(v):\n    return lambda: v\n")
-                .unwrap()
-                .as_c_str(),
-            std::ffi::CString::new("_janitor_ua.py").unwrap().as_c_str(),
-            std::ffi::CString::new("_janitor_ua").unwrap().as_c_str(),
-        )?;
-        let closure = make_default.getattr("make")?.call1((ua.as_str(),))?;
-        http.setattr("default_user_agent", closure)?;
+        let transport = py.import("breezy.transport")?;
+        if transport.hasattr("set_user_agent")? {
+            transport.call_method1("set_user_agent", (ua.as_str(),))?;
+        } else {
+            let http = py.import("breezy.transport.http")?;
+            let make_default = PyModule::from_code(
+                py,
+                std::ffi::CString::new("def make(v):\n    return lambda: v\n")
+                    .unwrap()
+                    .as_c_str(),
+                std::ffi::CString::new("_janitor_ua.py").unwrap().as_c_str(),
+                std::ffi::CString::new("_janitor_ua").unwrap().as_c_str(),
+            )?;
+            let closure = make_default.getattr("make")?.call1((ua.as_str(),))?;
+            http.setattr("default_user_agent", closure)?;
 
-        let urllib_http = py.import("breezy.transport.http.urllib")?;
-        let handler = urllib_http.getattr("AbstractHTTPHandler")?;
-        let defaults = handler.getattr("_default_headers")?;
-        defaults.set_item("User-agent", ua.as_str())?;
+            let urllib_http = py.import("breezy.transport.http.urllib")?;
+            let handler = urllib_http.getattr("AbstractHTTPHandler")?;
+            let defaults = handler.getattr("_default_headers")?;
+            defaults.set_item("User-agent", ua.as_str())?;
+        }
 
         let urllib_request = py.import("urllib.request")?;
         let opener = urllib_request.call_method0("build_opener")?;
@@ -190,22 +198,89 @@ mod tests {
         assert!(service_ua.contains(VERSION));
     }
 
+    /// Serve HTTP on a local port and report the User-Agent header of every request.
+    fn user_agent_server() -> (String, std::sync::mpsc::Receiver<Option<String>>) {
+        use std::io::{BufRead, BufReader, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut user_agent = None;
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some((name, value)) = line.split_once(':') {
+                        if name.eq_ignore_ascii_case("user-agent") {
+                            user_agent = Some(value.trim().to_string());
+                        }
+                    }
+                }
+                stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .unwrap();
+                if tx.send(user_agent).is_err() {
+                    break;
+                }
+            }
+        });
+        (url, rx)
+    }
+
     #[test]
-    fn set_user_agent_rebinds_breezy_default() {
+    fn set_user_agent_reaches_breezy_and_urllib_requests() {
         use pyo3::prelude::*;
 
-        set_user_agent(Some("janitor-test/1.2.3")).expect("set_user_agent failed");
+        let (url, seen) = user_agent_server();
+        let next_user_agent = || {
+            seen.recv_timeout(std::time::Duration::from_secs(30))
+                .expect("no request reached the server")
+        };
+        let breezy_get = || {
+            Python::attach(|py| {
+                let transport = py
+                    .import("breezy.transport")
+                    .unwrap()
+                    .call_method1("get_transport_from_url", (url.as_str(),))
+                    .unwrap();
+                let body: Vec<u8> = transport
+                    .call_method1("get_bytes", ("file",))
+                    .unwrap()
+                    .extract()
+                    .unwrap();
+                assert_eq!(body, b"ok");
+            })
+        };
+        let urllib_get = || {
+            Python::attach(|py| {
+                let response = py
+                    .import("urllib.request")
+                    .unwrap()
+                    .call_method1("urlopen", (format!("{url}file"),))
+                    .unwrap();
+                let body: Vec<u8> = response.call_method0("read").unwrap().extract().unwrap();
+                response.call_method0("close").unwrap();
+                assert_eq!(body, b"ok");
+            })
+        };
 
-        Python::attach(|py| {
-            let http = py.import("breezy.transport.http").unwrap();
-            let seen: String = http
-                .getattr("default_user_agent")
-                .unwrap()
-                .call0()
-                .unwrap()
-                .extract()
-                .unwrap();
-            assert_eq!(seen, "janitor-test/1.2.3");
-        });
+        set_user_agent(Some("janitor-test/1.2.3")).expect("set_user_agent failed");
+        breezy_get();
+        assert_eq!(next_user_agent().as_deref(), Some("janitor-test/1.2.3"));
+        urllib_get();
+        assert_eq!(next_user_agent().as_deref(), Some("janitor-test/1.2.3"));
+
+        set_user_agent(None).expect("set_user_agent failed");
+        breezy_get();
+        assert_eq!(next_user_agent(), Some(default_user_agent()));
+        urllib_get();
+        assert_eq!(next_user_agent(), Some(default_user_agent()));
     }
 }
