@@ -281,11 +281,16 @@ async fn main() -> Result<(), i32> {
         })?,
     });
 
-    if args.once {
-        // The rate limiter needs the counts.
-        if let Err(e) = janitor_publish::refresh_bucket_mp_counts(state.clone()).await {
+    // The rate limiter needs the counts, so without them there is no point
+    // in going on.
+    janitor_publish::refresh_bucket_mp_counts(state.clone())
+        .await
+        .map_err(|e| {
             log::error!("Failed to count merge proposals: {}", e);
-        }
+            1
+        })?;
+
+    if args.once {
         janitor_publish::publish_pending_ready(state, args.push_limit, args.require_binary_diff)
             .await
             .map_err(|e| {
@@ -315,8 +320,6 @@ async fn main() -> Result<(), i32> {
             log::error!("Publish queue loop stopped: {:?}", queue.await);
             std::process::exit(1);
         });
-
-        tokio::spawn(janitor_publish::refresh_bucket_mp_counts(state.clone()));
 
         tokio::spawn(janitor_publish::listen_to_runner(state.clone()));
 
