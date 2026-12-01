@@ -2965,7 +2965,8 @@ async fn finish_active_run_multipart(
 /// queue-item assignment, pub/sub `queue`, bump the last-success
 /// Prometheus gauge, and spawn a follow-up
 /// [`janitor::schedule::do_schedule_regular`] for the same
-/// `(codebase, campaign)`. Errors are logged but not propagated: the
+/// `(codebase, campaign)` in the change set the run was queued with,
+/// `queued_change_set`. Errors are logged but not propagated: the
 /// run has already been persisted and the caller's HTTP response
 /// should reflect that, not a transient pub/sub or follow-up
 /// scheduling failure.
@@ -2973,6 +2974,7 @@ async fn publish_finish_events(
     state: &Arc<AppState>,
     run_id: &RunId,
     janitor_result: &crate::JanitorResult,
+    queued_change_set: Option<&ChangeSetId>,
     queue_id: i64,
 ) {
     // The DB writes already committed. If any of these Redis side
@@ -3009,7 +3011,10 @@ async fn publish_finish_events(
     let pool = state.database.pool().clone();
     let codebase = janitor_result.codebase.clone();
     let campaign = janitor_result.campaign.clone();
-    let change_set = janitor_result.change_set.clone();
+    // Not `janitor_result.change_set`: `finish_run` sets that to the
+    // run's own id when the run was queued without a change set, and
+    // no candidate is stored under it.
+    let change_set = queued_change_set.cloned();
     let context_str = janitor_result
         .context
         .as_ref()
@@ -3343,7 +3348,14 @@ async fn finish_run_multipart_internal(
 
     // Publish the completed result to subscribers and tear down the
     // active-run state.
-    publish_finish_events(&state, &run_id, &janitor_result, active_run.queue_id).await;
+    publish_finish_events(
+        &state,
+        &run_id,
+        &janitor_result,
+        active_run.change_set.as_ref(),
+        active_run.queue_id,
+    )
+    .await;
     crate::metrics::MetricsCollector::set_active_runs(
         &active_run.worker_name,
         state

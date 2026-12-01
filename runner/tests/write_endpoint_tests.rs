@@ -2064,6 +2064,77 @@ async fn end_to_end_assignment_lifecycle() {
     );
 }
 
+/// After a run finishes, the runner queues the next run of the same
+/// candidate. A run queued without a change set is stored with its
+/// own id as its change set, so the candidate has to be looked up
+/// with the change set the run was queued with.
+#[tokio::test]
+async fn finish_queues_follow_up_run_for_candidate_without_change_set() {
+    let Some((app, state)) = setup_with_campaign().await else {
+        eprintln!("skipping: no test resources");
+        return;
+    };
+    let pool = state.database.pool().clone();
+
+    let assignment = assign_one(app.clone(), &state, "follow-up-cb").await;
+    let run_id = assignment["id"].as_str().expect("id must be a string");
+
+    let boundary = "follow-up-boundary";
+    let worker_result = r#"{"code":"success","description":"follow-up"}"#;
+    let multipart_body = format!(
+        "--{boundary}\r\n\
+         Content-Disposition: form-data; name=\"metadata\"; filename=\"result.json\"\r\n\
+         Content-Type: application/json\r\n\r\n\
+         {worker_result}\r\n\
+         --{boundary}--\r\n"
+    );
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("/active-runs/{run_id}/finish"))
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(Body::from(multipart_body))
+        .unwrap();
+    let response = app.oneshot(req).await.unwrap();
+    let status = response.status();
+    let body = get_body(response).await;
+    assert!(
+        status == StatusCode::CREATED || status == StatusCode::OK,
+        "finish should succeed, got {status} with body {body}"
+    );
+
+    let own_change_set: bool = sqlx::query_scalar("SELECT change_set = id FROM run WHERE id = $1")
+        .bind(run_id)
+        .fetch_one(&pool)
+        .await
+        .expect("run row must exist after finish");
+    assert!(own_change_set, "the run should be in its own change set");
+
+    // The follow-up is scheduled in the background after the response.
+    let mut requester = None;
+    for _ in 0..100 {
+        requester = sqlx::query_scalar::<_, Option<String>>(
+            "SELECT requester FROM queue \
+             WHERE codebase = 'follow-up-cb' AND campaign = 'test-campaign'",
+        )
+        .fetch_optional(&pool)
+        .await
+        .expect("queue query")
+        .flatten();
+        if requester.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        requester.as_deref(),
+        Some("after run schedule"),
+        "finishing the run should queue its candidate again"
+    );
+}
+
 /// Seed a candidate ready to be assigned, then walk the setup that
 /// `end_to_end_assignment_lifecycle` uses, and return the parsed
 /// assignment body. Used by the tests below that assert on the wire
