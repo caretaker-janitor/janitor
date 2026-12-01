@@ -3446,7 +3446,8 @@ async fn publish_finish_events(
     // campaign. CandidateUnavailable is non-fatal: a one-off schedule
     // may have had no underlying candidate, or the candidate may have
     // been removed since this run started.
-    let pool = state.database.pool().clone();
+    let database = state.database.clone();
+    let pool = database.pool().clone();
     let codebase = janitor_result.codebase.clone();
     let campaign = janitor_result.campaign.clone();
     let change_set = janitor_result.change_set.clone();
@@ -3512,39 +3513,67 @@ async fn publish_finish_events(
             &result_code,
             main_branch_revision.as_ref(),
         ) {
-            match janitor::schedule::do_schedule_control(
-                &pool,
-                &codebase,
-                // Its own change set, so the unchanged-run lookups find it.
-                None,
-                main_branch_revision.as_ref(),
-                None,
-                false,
-                Some("control"),
-                Some("after successful run"),
-                None,
-            )
-            .await
-            {
-                Ok(_) => {}
-                Err(janitor::schedule::Error::CandidateUnavailable { .. }) => {
-                    log::debug!(
-                        "no control candidate for {} after {}",
-                        codebase,
-                        log_id_owned
-                    );
-                }
-                Err(e) => {
-                    log::warn!(
-                        "Failed to schedule control for {} after {}: {}",
-                        codebase,
-                        log_id_owned,
-                        e
-                    );
+            if let Some(main_branch_revision) = main_branch_revision {
+                match schedule_paired_control(&database, &codebase, &main_branch_revision).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        log::debug!(
+                            "not scheduling control for {} after {}: {} has an unchanged run",
+                            codebase,
+                            log_id_owned,
+                            main_branch_revision
+                        );
+                    }
+                    Err(janitor::schedule::Error::CandidateUnavailable { .. }) => {
+                        log::debug!(
+                            "no control candidate for {} after {}",
+                            codebase,
+                            log_id_owned
+                        );
+                    }
+                    Err(e) => {
+                        log::warn!(
+                            "Failed to schedule control for {} after {}: {}",
+                            codebase,
+                            log_id_owned,
+                            e
+                        );
+                    }
                 }
             }
         }
     });
+}
+
+/// Queue a control run of `codebase` at `main_branch_revision`, unless
+/// an unchanged run of that revision exists already. Returns whether
+/// one was queued.
+async fn schedule_paired_control(
+    database: &crate::database::RunnerDatabase,
+    codebase: &CodebaseName,
+    main_branch_revision: &breezyshim::RevisionId,
+) -> Result<bool, janitor::schedule::Error> {
+    if database
+        .get_unchanged_run(codebase, &main_branch_revision.to_string())
+        .await?
+        .is_some()
+    {
+        return Ok(false);
+    }
+    janitor::schedule::do_schedule_control(
+        database.pool(),
+        codebase,
+        // Its own change set, so the unchanged-run lookups find it.
+        None,
+        Some(main_branch_revision),
+        None,
+        false,
+        Some("control"),
+        Some("after successful run"),
+        None,
+    )
+    .await?;
+    Ok(true)
 }
 
 /// Store the artifacts of a run, falling back to the backup artifact
@@ -5550,6 +5579,65 @@ distribution {
             }
             other => panic!("expected Ok, got {:?}", other),
         }
+    }
+
+    /// A successful run queues a control run of its base revision,
+    /// unless an unchanged run of that revision exists already.
+    #[tokio::test]
+    async fn test_schedule_paired_control_once_per_revision() {
+        let Ok(Some(db)) = crate::test_utils::TestDatabase::new_optional_with_schema(
+            crate::test_utils::TestSchema::Core,
+        )
+        .await
+        else {
+            eprintln!("Skipping: no Postgres available");
+            return;
+        };
+        let pool = &db.pool;
+        sqlx::raw_sql(
+            "INSERT INTO codebase (name) VALUES ('foo');
+             INSERT INTO change_set (id, campaign) VALUES ('ctl-1', 'control');
+             INSERT INTO run (id, command, result_code, campaign, logfilenames, change_set, \
+                              codebase, vcs_type, branch_url, revision, main_branch_revision, \
+                              start_time, finish_time) \
+             VALUES ('ctl-1', 'brz up', 'success', 'control', '{}', 'ctl-1', 'foo', 'git', \
+                     'https://example.com/foo', 'base-rev', 'base-rev', \
+                     '2024-01-01 00:00:00', '2024-01-01 00:10:00');
+             SELECT refresh_last_run('foo', 'control');",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        let database = crate::database::RunnerDatabase::new(pool.clone());
+        let codebase: CodebaseName = "foo".parse().unwrap();
+
+        let queued = super::schedule_paired_control(
+            &database,
+            &codebase,
+            &breezyshim::RevisionId::from(b"base-rev".to_vec()),
+        )
+        .await
+        .unwrap();
+        assert!(!queued, "base-rev has a control run already");
+        let commands: Vec<String> = sqlx::query_scalar("SELECT command FROM queue")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+        assert!(commands.is_empty());
+
+        let queued = super::schedule_paired_control(
+            &database,
+            &codebase,
+            &breezyshim::RevisionId::from(b"new-rev".to_vec()),
+        )
+        .await
+        .unwrap();
+        assert!(queued, "new-rev has no control run yet");
+        let commands: Vec<String> = sqlx::query_scalar("SELECT command FROM queue")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+        assert_eq!(commands, ["brz up '--revision=new-rev'"]);
     }
 
     /// Regression for `admin_cleanup_runs`. The handler selects
