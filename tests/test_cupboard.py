@@ -306,9 +306,26 @@ def test_workers():
     template.render(worker_link_is_global=worker_link_is_global)
 
 
-def test_start():
-    env = Environment(loader=template_loader)
-    env.get_template("cupboard/start.html")
+@pytest.mark.parametrize("user", [None, {"name": "alice"}])
+def test_start(user):
+    env = _cupboard_env()
+    page = BeautifulSoup(
+        env.get_template("cupboard/start.html").render(
+            user=user, extra_cupboard_links=[("Extra", "/extra")]
+        ),
+        "html.parser",
+    )
+
+    # The pages are listed in the sidebar only.
+    body = page.find("div", class_="section")
+    assert [a["href"] for a in body.find_all("a")] == ["/"]
+    sidebar = [
+        a["href"] for a in page.find("div", class_="sphinxsidebar").find_all("a")
+    ]
+    assert "/cupboard/queue" in sidebar
+    assert "/cupboard/api/docs" in sidebar
+    assert "/extra" in sidebar
+    assert ("/api-tokens" in sidebar) == (user is not None)
 
 
 def test_reprocess_logs():
