@@ -67,6 +67,23 @@ struct Args {
     use_cached_only: bool,
 }
 
+/// Load the Breezy plugins, which provide the forge connectors.
+///
+/// The forges (GitHub, GitLab, Launchpad, Gitea) only register
+/// themselves when their plugins load, so without this `get_forge`
+/// answers `UnsupportedForge` for every branch and the runner never
+/// finds a resume branch on a forge.
+///
+/// spawn_blocking because loading the plugins may probe the network
+/// for forge connectors, which must not run on the Tokio executor
+/// thread.
+async fn load_breezy_plugins() -> Result<(), tokio::task::JoinError> {
+    tokio::task::spawn_blocking(|| {
+        let _ = breezyshim::plugin::load_plugins();
+    })
+    .await
+}
+
 #[tokio::main]
 async fn main() -> Result<(), i32> {
     let args = Args::parse();
@@ -118,6 +135,11 @@ async fn main() -> Result<(), i32> {
         );
         return Err(1);
     }
+
+    load_breezy_plugins().await.map_err(|e| {
+        eprintln!("Failed to load the Breezy plugins: {}", e);
+        1
+    })?;
 
     // Build and initialize the application
     let app = app_builder.build().await.map_err(|e| {
@@ -189,4 +211,26 @@ async fn main() -> Result<(), i32> {
     })?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use breezyshim::forge::iter_forge_instances;
+
+    fn forge_kinds() -> Vec<String> {
+        iter_forge_instances().map(|f| f.forge_kind()).collect()
+    }
+
+    #[tokio::test]
+    async fn test_load_breezy_plugins_registers_forges() {
+        // Nothing else in this binary loads the plugins, so no forge is
+        // known yet.
+        assert_eq!(forge_kinds(), Vec::<String>::new());
+
+        super::load_breezy_plugins().await.unwrap();
+
+        // GitHub always has an instance, with or without credentials.
+        let kinds = forge_kinds();
+        assert!(kinds.contains(&"GitHub".to_string()), "{:?}", kinds);
+    }
 }
