@@ -91,7 +91,6 @@ async fn build_state(pool: PgPool, bucket_rate_limiter: Box<dyn RateLimiter>) ->
         vcs_managers: Arc::new(HashMap::new()),
         modify_mp_limit: None,
         unexpected_mp_limit: None,
-        gpg: Arc::new(breezyshim::gpg::GPGContext::new()),
         require_binary_diff: false,
         auto_publish: true,
         health_checker,
@@ -1516,5 +1515,61 @@ test_with_database! {
             limiter.get_stats().map(|stats| stats.per_bucket),
             Some(maplit::hashmap! {"a".to_string() => 2, "b".to_string() => 1})
         );
+    }
+}
+
+/// Parallel `GET /credentials` requests list and export the PGP keys at
+/// the same time. gpgme aborts the process if they share one context.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_credentials_parallel_requests() {
+    let gnupg_home = tempfile::tempdir().unwrap();
+    let status = std::process::Command::new("gpg")
+        .env("GNUPGHOME", gnupg_home.path())
+        .args(["--batch", "--passphrase", "", "--quick-gen-key"])
+        .args([
+            "publish-test <publish-test@example.invalid>",
+            "default",
+            "default",
+            "never",
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .expect("gpg --quick-gen-key");
+    assert!(status.success(), "gpg --quick-gen-key failed");
+    // gpgme reads GNUPGHOME, and no other test in this file uses gpg.
+    std::env::set_var("GNUPGHOME", gnupg_home.path());
+
+    let pool = PgPool::connect_lazy("postgres://localhost/unused").unwrap();
+    let app = build_app(pool).await;
+    let requests: Vec<_> = (0..32)
+        .map(|_| {
+            let app = app.clone();
+            tokio::spawn(async move {
+                let req = Request::builder()
+                    .uri("/credentials")
+                    .body(Body::empty())
+                    .unwrap();
+                let resp = app.oneshot(req).await.unwrap();
+                let status = resp.status();
+                let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                (
+                    status,
+                    serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+                )
+            })
+        })
+        .collect();
+    for request in requests {
+        let (status, body) = request.await.unwrap();
+        assert_eq!(status, StatusCode::OK);
+        let pgp_keys = body["pgp_keys"].as_array().unwrap();
+        assert_eq!(pgp_keys.len(), 1);
+        assert!(pgp_keys[0]
+            .as_str()
+            .unwrap()
+            .starts_with("-----BEGIN PGP PUBLIC KEY BLOCK-----"));
     }
 }

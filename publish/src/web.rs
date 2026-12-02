@@ -1656,7 +1656,7 @@ fn armor_public_key(data: &[u8]) -> std::io::Result<String> {
         (status = 500, description = "Listing the keys or forges failed", body = ErrorResponse),
     )
 )]
-async fn get_credentials(State(state): State<Arc<AppState>>) -> Response {
+async fn get_credentials() -> Response {
     // SSH public keys: scan ~/.ssh for *.pub. Use dirs::home_dir
     // semantics (HOME on Unix) but fall back to /root on
     // containers where HOME is unset rather than silently
@@ -1697,29 +1697,28 @@ async fn get_credentials(State(state): State<Arc<AppState>>) -> Response {
 
     // PGP keys: enumerate the secret keyring and minimal-export each.
     // breezyshim::gpg uses PyO3 internally, so move the work to a
-    // blocking thread.
-    let pgp_keys = {
-        let gpg = state.gpg.clone();
-        match tokio::task::spawn_blocking(move || {
-            let mut keys = Vec::new();
-            for entry in gpg.keylist(true) {
-                match armor_public_key(&gpg.key_export_minimal(&entry.fpr)) {
-                    Ok(armored) => keys.push(armored),
-                    Err(e) => log::warn!("Skipping PGP key {}: {}", entry.fpr, e),
-                }
+    // blocking thread. A gpgme context can't be used from two threads at
+    // once, so each request gets its own.
+    let pgp_keys = match tokio::task::spawn_blocking(|| {
+        let gpg = breezyshim::gpg::GPGContext::new();
+        let mut keys = Vec::new();
+        for entry in gpg.keylist(true) {
+            match armor_public_key(&gpg.key_export_minimal(&entry.fpr)) {
+                Ok(armored) => keys.push(armored),
+                Err(e) => log::warn!("Skipping PGP key {}: {}", entry.fpr, e),
             }
-            keys
-        })
-        .await
-        {
-            Ok(keys) => keys,
-            Err(e) => {
-                log::error!("PGP keylist task panicked: {}", e);
-                return error_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "PGP keylist task panicked",
-                );
-            }
+        }
+        keys
+    })
+    .await
+    {
+        Ok(keys) => keys,
+        Err(e) => {
+            log::error!("PGP keylist task panicked: {}", e);
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "PGP keylist task panicked",
+            );
         }
     };
 

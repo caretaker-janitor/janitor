@@ -2610,8 +2610,6 @@ pub struct AppState {
     pub modify_mp_limit: Option<i32>,
     /// Optional limit on the number of unexpected errors.
     pub unexpected_mp_limit: Option<i32>,
-    /// GPG context for signing commits.
-    pub gpg: Arc<breezyshim::gpg::GPGContext>,
     /// Whether to require binary diffs.
     pub require_binary_diff: bool,
     /// Whether the periodic loop publishes approved runs (off with --no-auto-publish).
