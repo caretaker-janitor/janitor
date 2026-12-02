@@ -105,7 +105,8 @@ impl ArchiveDatabase {
         // `DISTINCT ON (source) ... ORDER BY source, version DESC`
         // picks the newest version per source. Without it, multiple
         // versions of the same source land in Packages/Sources and
-        // apt picks arbitrarily between them.
+        // apt picks arbitrarily between them. `finish_time DESC` picks
+        // the latest run if several built that version.
         //
         // Component / architecture / binary_files / source_files are
         // still projected as synthetic constants (the scanner fills
@@ -131,7 +132,7 @@ impl ArchiveDatabase {
             JOIN run r ON debian_build.run_id = r.id
             WHERE debian_build.distribution = $1
               AND r.publish_status != 'rejected'
-            ORDER BY debian_build.source, debian_build.version DESC
+            ORDER BY debian_build.source, debian_build.version DESC, r.finish_time DESC
         "#;
 
         let builds: Vec<BuildRecord> = sqlx::query_as(query)
@@ -176,7 +177,7 @@ impl ArchiveDatabase {
             JOIN run r ON debian_build.run_id = r.id
             WHERE r.change_set = $1
               AND r.publish_status != 'rejected'
-            ORDER BY debian_build.source, debian_build.version DESC
+            ORDER BY debian_build.source, debian_build.version DESC, r.finish_time DESC
         "#;
 
         let builds: Vec<BuildRecord> = sqlx::query_as(query)
@@ -242,6 +243,48 @@ impl From<BuildRecord> for BuildInfo {
             component: record.component,
             binary_files: record.binary_files,
             source_files: record.source_files,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use janitor::test_with_database;
+
+    test_with_database! {
+        schema = Debian;
+        async fn builds_use_newest_run_of_a_version(test_db: TestDatabase) {
+            sqlx::raw_sql(
+                "INSERT INTO codebase (name) VALUES ('hello');
+                 INSERT INTO change_set (id, campaign) VALUES ('cs', 'unchanged');
+                 INSERT INTO run (id, command, campaign, codebase, result_code,
+                                  start_time, finish_time, logfilenames, change_set)
+                 SELECT id, '', 'unchanged', 'hello', 'success', finish_time, finish_time, '{}', 'cs'
+                 FROM (VALUES ('older', '2026-01-01'::timestamptz),
+                              ('newest', '2026-01-03'),
+                              ('middle', '2026-01-02')) AS r (id, finish_time);
+                 INSERT INTO debian_build (run_id, version, distribution, source)
+                 VALUES ('older', '1.0-1', 'unstable', 'hello'),
+                        ('newest', '1.0-1', 'unstable', 'hello'),
+                        ('middle', '1.0-1', 'unstable', 'hello');",
+            )
+            .execute(test_db.pool())
+            .await
+            .unwrap();
+
+            let db = ArchiveDatabase::new(test_db.pool().clone());
+            let suite = db.get_builds_for_suite("unstable").await.unwrap();
+            let changeset = db
+                .get_builds_for_changeset(&ChangeSetId::new("cs").unwrap())
+                .await
+                .unwrap();
+            for builds in [suite, changeset] {
+                assert_eq!(
+                    builds.into_iter().map(|b| b.run_id).collect::<Vec<_>>(),
+                    vec![RunId::new("newest").unwrap()]
+                );
+            }
         }
     }
 }
