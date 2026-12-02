@@ -11,7 +11,7 @@ use std::sync::Arc;
 use janitor_types::Campaign;
 use tokio::sync::{Mutex, RwLock};
 use tokio::task::JoinHandle;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, info};
 
 use crate::config::{AptRepositoryConfig, ArchiveConfig};
 use crate::error::{ArchiveError, ArchiveResult};
@@ -150,7 +150,7 @@ impl GeneratorManager {
         );
 
         let Some(repositories) = self.campaign_to_repository.get(campaign_name) else {
-            warn!("No repositories found for campaign: {}", campaign_name);
+            debug!("No repositories found for campaign: {}", campaign_name);
             return;
         };
 
@@ -441,5 +441,49 @@ mod tests {
         let mapping = build_campaign_mapping(&ac).unwrap();
         assert_eq!(mapping.len(), 1);
         assert_eq!(mapping.get("unstable").unwrap()[0].name, "unstable");
+    }
+
+    /// Campaigns without an apt repository are a normal setup, so
+    /// a successful build in one must not log a warning.
+    #[tokio::test]
+    async fn trigger_campaign_without_repository_does_not_warn() {
+        use std::sync::Mutex;
+        use tracing_subscriber::layer::SubscriberExt;
+
+        struct Levels(Arc<Mutex<Vec<tracing::Level>>>);
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Levels {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _ctx: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                self.0.lock().unwrap().push(*event.metadata().level());
+            }
+        }
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let scanner = crate::scanner::PackageScanner::new(tmp.path().to_str().unwrap())
+            .await
+            .unwrap();
+        let pool = sqlx::PgPool::connect_lazy("postgresql://localhost/unused").unwrap();
+        let generator = RepositoryGenerator::new(
+            Arc::new(scanner),
+            Arc::new(crate::database::BuildManager::new(pool)),
+            crate::repository::RepositoryGenerationConfig::default(),
+        );
+        let config = make_archive_config(vec![repo("unstable", "unstable")], None);
+        let manager = GeneratorManager::new(config, generator).unwrap();
+
+        let levels = Arc::new(Mutex::new(Vec::new()));
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::registry().with(Levels(Arc::clone(&levels))),
+        );
+        manager
+            .trigger_campaign(&Campaign::new("lintian-fixes").unwrap())
+            .await;
+
+        let levels = levels.lock().unwrap();
+        assert!(!levels.is_empty());
+        assert!(levels.iter().all(|level| *level > tracing::Level::WARN));
     }
 }
