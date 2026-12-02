@@ -105,7 +105,8 @@ impl ArchiveDatabase {
         // `DISTINCT ON (source) ... ORDER BY source, version DESC`
         // picks the newest version per source. Without it, multiple
         // versions of the same source land in Packages/Sources and
-        // apt picks arbitrarily between them.
+        // apt picks arbitrarily between them. `finish_time DESC`, then
+        // `id`, picks the newest run of that version.
         //
         // Component / architecture / binary_files / source_files are
         // still projected as synthetic constants (the scanner fills
@@ -131,7 +132,7 @@ impl ArchiveDatabase {
             JOIN run r ON debian_build.run_id = r.id
             WHERE debian_build.distribution = $1
               AND r.publish_status != 'rejected'
-            ORDER BY debian_build.source, debian_build.version DESC
+            ORDER BY debian_build.source, debian_build.version DESC, r.finish_time DESC NULLS LAST, r.id
         "#;
 
         let builds: Vec<BuildRecord> = sqlx::query_as(query)
@@ -176,7 +177,7 @@ impl ArchiveDatabase {
             JOIN run r ON debian_build.run_id = r.id
             WHERE r.change_set = $1
               AND r.publish_status != 'rejected'
-            ORDER BY debian_build.source, debian_build.version DESC
+            ORDER BY debian_build.source, debian_build.version DESC, r.finish_time DESC NULLS LAST, r.id
         "#;
 
         let builds: Vec<BuildRecord> = sqlx::query_as(query)
@@ -242,6 +243,73 @@ impl From<BuildRecord> for BuildInfo {
             component: record.component,
             binary_files: record.binary_files,
             source_files: record.source_files,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ArchiveDatabase;
+    use janitor::test_with_database;
+    use janitor_types::ChangeSetId;
+
+    async fn insert_build(pool: &sqlx::PgPool, run_id: &str, version: &str, finish_time: &str) {
+        sqlx::query(
+            "INSERT INTO run (id, command, campaign, codebase, result_code, start_time, finish_time,
+                              logfilenames, change_set)
+             VALUES ($1, '', 'control', 'hello', 'success',
+                     $2::timestamp - INTERVAL '1 minute', $2::timestamp, '{}', 'cs-1')",
+        )
+        .bind(run_id)
+        .bind(finish_time)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO debian_build (run_id, version, distribution, source)
+             VALUES ($1, $2, 'unchanged', 'hello')",
+        )
+        .bind(run_id)
+        .bind(version)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    test_with_database! {
+        schema = Debian;
+        async fn newest_run_wins_among_builds_of_the_same_version(test_db: TestDatabase) {
+            let pool = test_db.pool();
+            sqlx::query(
+                "INSERT INTO codebase (name, branch_url, url, vcs_type)
+                 VALUES ('hello', 'https://example.invalid/hello', 'https://example.invalid/hello', 'git')",
+            )
+            .execute(pool)
+            .await
+            .unwrap();
+            sqlx::query("INSERT INTO change_set (id, campaign) VALUES ('cs-1', 'control')")
+                .execute(pool)
+                .await
+                .unwrap();
+            // run-old goes in first, so the old order picked it. run-lower
+            // finished last but has a lower version.
+            insert_build(pool, "run-old", "2.10-3", "2026-01-01 10:00").await;
+            insert_build(pool, "run-new", "2.10-3", "2026-01-02 10:00").await;
+            insert_build(pool, "run-lower", "2.10-2", "2026-01-03 10:00").await;
+
+            let db = ArchiveDatabase::new(pool.clone());
+            let suite = db.get_builds_for_suite("unchanged").await.unwrap();
+            let changeset = db
+                .get_builds_for_changeset(&ChangeSetId::new("cs-1").unwrap())
+                .await
+                .unwrap();
+            for builds in [suite, changeset] {
+                let picked: Vec<(&str, &str)> = builds
+                    .iter()
+                    .map(|b| (b.run_id.as_str(), b.version.as_str()))
+                    .collect();
+                assert_eq!(picked, vec![("run-new", "2.10-3")]);
+            }
         }
     }
 }
