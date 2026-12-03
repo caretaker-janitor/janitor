@@ -8,6 +8,7 @@ from aiohttp import web
 
 from . import check_logged_in
 from .common import render_template_for_request
+from .openid import current_userinfo
 
 TOKEN_DAYS = ["7", "30", "60", "90"]
 
@@ -27,7 +28,7 @@ async def api_token_middleware(request, handler):
     ):
         async with request.app["pool"].acquire() as conn:
             row = await conn.fetchrow(
-                "SELECT userinfo, expires_at < NOW() AS expired "
+                "SELECT owner, expires_at < NOW() AS expired "
                 "FROM site_api_token WHERE hash = $1",
                 token_hash(authorization.removeprefix("Bearer ")),
             )
@@ -35,7 +36,10 @@ async def api_token_middleware(request, handler):
             raise web.HTTPUnauthorized(text="invalid token")
         if row["expired"]:
             raise web.HTTPUnauthorized(text="token expired")
-        request["user"] = row["userinfo"]
+        userinfo = await current_userinfo(request, request.app["pool"], row["owner"])
+        if userinfo is None:
+            raise web.HTTPUnauthorized(text="token owner must log in again")
+        request["user"] = userinfo
     return await handler(request)
 
 

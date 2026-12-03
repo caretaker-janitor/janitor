@@ -38,7 +38,7 @@ from janitor.site.pkg import generate_done_list
 from janitor.site.simple import create_app, handle_repo_list, main_async
 from janitor.vcs import RemoteBzrVcsManager, RemoteGitVcsManager
 
-from .conftest import _insert_run
+from .conftest import _insert_codebase, _insert_run
 
 
 @pytest_asyncio.fixture()
@@ -582,6 +582,12 @@ async def _add_session(client, session_id, userinfo):
             session_id,
             userinfo,
         )
+        if "sub" in userinfo:
+            await conn.execute(
+                "INSERT INTO site_user (sub, userinfo) VALUES ($1, $2)",
+                userinfo["sub"],
+                userinfo,
+            )
 
 
 async def _get_session(client, session_id):
@@ -594,9 +600,9 @@ async def _get_session(client, session_id):
 @pytest.mark.parametrize(
     "userinfo, groups",
     [
-        ({"name": "Alice", "email": "alice@example.com"}, []),
-        ({"name": "Alice", "email": "alice@example.com", "groups": None}, []),
-        ({"name": "Alice", "email": "alice@example.com", "groups": ["x"]}, ["x"]),
+        ({"sub": "alice", "name": "Alice", "email": "alice@example.com"}, []),
+        ({"sub": "alice", "name": "Alice", "groups": None}, []),
+        ({"sub": "alice", "name": "Alice", "groups": ["x"]}, ["x"]),
     ],
 )
 async def test_oauth_callback_defaults_missing_groups_claim(
@@ -703,6 +709,123 @@ async def test_api_tokens(aiohttp_client, aiohttp_server, database_location):
     # Deleting a token also deletes the expired ones.
     async with client.app.database.acquire() as conn:
         assert await conn.fetchval("SELECT COUNT(*) FROM site_api_token") == 0
+
+
+async def test_groups_follow_the_provider(
+    aiohttp_client, aiohttp_server, database_location
+):
+    """A group removed or a grant revoked at the provider reaches the site."""
+    userinfo = {"sub": "alice", "name": "Alice", "groups": ["admins", "qa"]}
+    refresh_tokens = ["refresh-1"]
+
+    async def handle_discovery(request):
+        base = request.url.origin()
+        return web.json_response(
+            {
+                "authorization_endpoint": str(base / "authorize"),
+                "token_endpoint": str(base / "token"),
+                "userinfo_endpoint": str(base / "userinfo"),
+            }
+        )
+
+    async def handle_token(request):
+        form = await request.post()
+        if form["grant_type"] == "refresh_token":
+            if form["refresh_token"] not in refresh_tokens:
+                return web.json_response({"error": "invalid_grant"}, status=400)
+            refresh_tokens[:] = ["refresh-2"]
+        return web.json_response(
+            {
+                "token_type": "Bearer",
+                "access_token": "the-access-token",
+                "refresh_token": refresh_tokens[0],
+            }
+        )
+
+    async def handle_userinfo(request):
+        assert request.headers["Authorization"] == "Bearer the-access-token"
+        return web.json_response(userinfo)
+
+    provider_app = web.Application()
+    provider_app.router.add_get("/.well-known/openid-configuration", handle_discovery)
+    provider_app.router.add_post("/token", handle_token)
+    provider_app.router.add_get("/userinfo", handle_userinfo)
+    provider = await aiohttp_server(provider_app)
+
+    reviews_sent = []
+
+    async def handle_run_post(request):
+        reviews_sent.append(request.match_info["run_id"])
+        return web.json_response({})
+
+    runner_app = web.Application()
+    runner_app.router.add_post("/runs/{run_id}", handle_run_post)
+    runner = await aiohttp_server(runner_app)
+
+    oauth2_provider = f"""oauth2_provider {{
+  client_id: "test-client"
+  client_secret: "test-secret"
+  base_url: "{provider.make_url("/")}"
+  admin_group: "admins"
+  qa_reviewer_group: "qa"
+}}"""
+    _private_app, app = await create_app(
+        config=create_config(database_location, oauth2_provider),
+        external_url="https://example.com/",
+        runner_url=str(runner.make_url("/")),
+        redis=FakeRedis(),
+    )
+    client = await aiohttp_client(app)
+    now = utcnow()
+    async with client.app.database.acquire() as conn:
+        await _insert_codebase(conn, "foo")
+        await _insert_run(
+            conn,
+            run_id="r1",
+            codebase="foo",
+            start_time=now - timedelta(hours=1),
+            finish_time=now,
+        )
+        await conn.execute(
+            "INSERT INTO site_api_token (hash, owner, userinfo, expires_at) "
+            "VALUES ($1, 'alice', $2, NOW() + INTERVAL '1 day')",
+            hashlib.sha256(b"the-token").hexdigest(),
+            userinfo,
+        )
+    session = {
+        "cookies": {"session_id": (await _callback(client)).cookies["session_id"].value}
+    }
+    token = {"headers": {"Authorization": "Bearer the-token"}}
+
+    async def roles():
+        # A QA review is sent to the runner, and only an admin gets past
+        # check_admin to the missing name.
+        got = []
+        for auth in (session, token):
+            reviews_sent.clear()
+            review = await client.post(
+                "/api/run/r1", data={"verdict": "approved"}, **auth
+            )
+            admin = await client.post("/cupboard/api/workers", **auth)
+            got.append((review.status, reviews_sent == ["r1"], admin.status))
+        return got
+
+    async def age_userinfo():
+        async with client.app.database.acquire() as conn:
+            await conn.execute(
+                "UPDATE site_user SET refreshed = NOW() - INTERVAL '1 hour'"
+            )
+
+    assert await roles() == [(200, True, 400), (200, True, 400)]
+    userinfo["groups"] = []
+    assert await roles() == [(200, True, 400), (200, True, 400)]
+    await age_userinfo()
+    assert await roles() == [(200, False, 401), (200, False, 401)]
+    refresh_tokens.clear()
+    await age_userinfo()
+    assert await roles() == [(401, False, 401), (401, False, 401)]
+    resp = await client.post("/api/run/r1", data={"verdict": "approved"}, **token)
+    assert (resp.status, await resp.text()) == (401, "token owner must log in again")
 
 
 async def test_result_file_log_from_runner(aiohttp_client, database_location):
@@ -824,7 +947,8 @@ async def test_oauth_callback_clears_state_cookie_with_matching_path(
     aiohttp_client, aiohttp_server, database_location
 ):
     provider = await _start_provider(
-        aiohttp_server, userinfo={"email": "alice@example.com", "groups": []}
+        aiohttp_server,
+        userinfo={"sub": "alice", "email": "alice@example.com", "groups": []},
     )
     client = await _openid_site(aiohttp_client, database_location, provider)
     resp = await _callback(client)
@@ -1113,7 +1237,8 @@ async def test_oauth_callback_goes_back_only_to_a_url_the_site_serves(
 ):
     # back_url is a plain cookie, so a request can set it without /login.
     provider = await _start_provider(
-        aiohttp_server, userinfo={"email": "alice@example.com", "groups": []}
+        aiohttp_server,
+        userinfo={"sub": "alice", "email": "alice@example.com", "groups": []},
     )
     client = await _openid_site(aiohttp_client, database_location, provider)
     locations = {}

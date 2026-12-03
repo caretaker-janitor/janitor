@@ -538,6 +538,15 @@ CREATE OR REPLACE TRIGGER expire_site_session_delete_old_rows_trigger
    AFTER INSERT ON site_session
    EXECUTE FUNCTION expire_site_session_delete_old_rows();
 
+-- The latest userinfo of each logged in user, and the refresh token that
+-- the site uses to fetch it again.
+CREATE TABLE site_user (
+  sub text primary key,
+  userinfo json not null,
+  refresh_token text,
+  refreshed timestamp not null default now()
+);
+
 CREATE TABLE site_api_token (
   hash text primary key,
   owner text not null,

@@ -108,6 +108,12 @@ at the provider.
 - Members of `admin_group` can also manage workers, runs, merge proposals
   and publishing.
 
+The site asks the provider for the user's groups again every five minutes,
+with the refresh token it got at login. A change of groups at the provider
+reaches the site's sessions and API tokens within that time. A user whose
+grant the provider no longer accepts, or a provider that gives no refresh
+token, is logged out after five minutes.
+
 `client_id`/`client_secret` can go directly in `oauth2_provider`, or be left
 out and set via the `OAUTH2_CLIENT_ID`/`OAUTH2_CLIENT_SECRET` environment
 variables instead, which are used as a fallback if the config fields are empty.

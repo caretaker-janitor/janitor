@@ -29,17 +29,102 @@ from yarl import URL
 # Seconds a user has to log in at the provider before the state cookie is gone.
 LOGIN_STATE_MAX_AGE = 10 * 60
 
+# Seconds the site trusts a user's groups before it asks the provider again.
+USERINFO_MAX_AGE = 5 * 60
+
+
+async def _fetch_userinfo(config_dict, access_token):
+    async with config_dict["http_client_session"].get(
+        config_dict["openid_config"]["userinfo_endpoint"],
+        headers={"Authorization": f"Bearer {access_token}"},
+        raise_for_status=True,
+    ) as resp:
+        userinfo = await resp.json()
+    # Some providers send no groups claim, or null; is_admin reads it on every page.
+    userinfo["groups"] = userinfo.get("groups") or []
+    return userinfo
+
+
+async def _refresh_access_token(config_dict, refresh_token):
+    """Return new tokens, or None if the provider no longer accepts the grant."""
+    oauth2_provider = config_dict["config"].oauth2_provider
+    params = {
+        "grant_type": "refresh_token",
+        "refresh_token": refresh_token,
+        "client_id": oauth2_provider.client_id or os.environ["OAUTH2_CLIENT_ID"],
+        "client_secret": oauth2_provider.client_secret
+        or os.environ["OAUTH2_CLIENT_SECRET"],
+    }
+    async with config_dict["http_client_session"].post(
+        config_dict["openid_config"]["token_endpoint"], data=params
+    ) as resp:
+        # An expired or revoked grant gives 400 or 401 (RFC 6749, section 5.2).
+        if resp.status in (400, 401):
+            return None
+        resp.raise_for_status()
+        return await resp.json()
+
+
+async def _store_user(conn, userinfo, refresh_token):
+    await conn.execute(
+        "INSERT INTO site_user (sub, userinfo, refresh_token) VALUES ($1, $2, $3) "
+        "ON CONFLICT (sub) DO UPDATE SET userinfo = EXCLUDED.userinfo, "
+        "refresh_token = EXCLUDED.refresh_token, refreshed = NOW()",
+        userinfo["sub"],
+        userinfo,
+        refresh_token,
+    )
+
+
+async def current_userinfo(request, pool, sub):
+    """Return the userinfo of a logged in user, or None if they are logged out.
+
+    Once the stored userinfo is older than USERINFO_MAX_AGE, it is fetched
+    from the provider again, so that changes to the user's groups and a
+    revoked grant reach the site.
+    """
+    if not request.config_dict["openid_config"]:
+        logging.warning("No OpenID configuration, so user %s is logged out", sub)
+        return None
+    async with pool.acquire() as conn:
+        # Only one request refreshes. The others use the stored userinfo meanwhile.
+        row = await conn.fetchrow(
+            "UPDATE site_user SET refreshed = NOW() WHERE sub = $1 "
+            "AND refreshed < NOW() - make_interval(secs => $2) "
+            "RETURNING refresh_token",
+            sub,
+            USERINFO_MAX_AGE,
+        )
+        if row is None:
+            return await conn.fetchval(
+                "SELECT userinfo FROM site_user WHERE sub = $1", sub
+            )
+    tokens = None
+    if row["refresh_token"] is not None:
+        tokens = await _refresh_access_token(request.config_dict, row["refresh_token"])
+    if tokens is None:
+        async with pool.acquire() as conn:
+            await conn.execute("DELETE FROM site_user WHERE sub = $1", sub)
+        return None
+    userinfo = await _fetch_userinfo(request.config_dict, tokens["access_token"])
+    async with pool.acquire() as conn:
+        await _store_user(
+            conn, userinfo, tokens.get("refresh_token", row["refresh_token"])
+        )
+    return userinfo
+
 
 @web.middleware
 async def openid_middleware(request, handler):
     session_id = request.cookies.get("session_id")
+    userinfo = None
     if session_id is not None:
         async with request.app.database.acquire() as conn:
-            userinfo = await conn.fetchval(
-                "SELECT userinfo FROM site_session WHERE id = $1", session_id
+            sub = await conn.fetchval(
+                "SELECT userinfo->>'sub' FROM site_session WHERE id = $1", session_id
             )
-    else:
-        userinfo = None
+        if sub is not None:
+            userinfo = await current_userinfo(request, request.app.database, sub)
     request["user"] = userinfo
     resp = await handler(request)
     return resp
@@ -103,19 +188,14 @@ async def handle_oauth_callback(request):
                 text="Expected bearer token, got {}".format(resp["token_type"]),
             )
         access_token = resp["access_token"]
+        refresh_token = resp.get("refresh_token")
 
     back_url = await _site_path(request, request.cookies.get("back_url", "/")) or "/"
 
-    async with request.app["http_client_session"].get(
-        request.app["openid_config"]["userinfo_endpoint"],
-        headers={"Authorization": f"Bearer {access_token}"},
-        raise_for_status=True,
-    ) as resp:
-        userinfo = await resp.json()
-    # Some providers send no groups claim, or null; is_admin reads it on every page.
-    userinfo["groups"] = userinfo.get("groups") or []
+    userinfo = await _fetch_userinfo(request.app, access_token)
     session_id = str(uuid.uuid4())
     async with request.app.database.acquire() as conn:
+        await _store_user(conn, userinfo, refresh_token)
         await conn.execute(
             """
 INSERT INTO site_session (id, userinfo) VALUES ($1, $2)
@@ -123,8 +203,6 @@ INSERT INTO site_session (id, userinfo) VALUES ($1, $2)
             session_id,
             userinfo,
         )
-
-    # TODO(jelmer): Store access token / refresh token?
 
     callback_path = request.app.router["oauth2-callback"].url_for()
     resp = web.HTTPFound(back_url)
