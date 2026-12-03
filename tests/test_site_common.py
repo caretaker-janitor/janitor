@@ -21,7 +21,11 @@ from aiohttp import web
 
 from janitor import utcnow
 from janitor.config import read_string as read_config_string
-from janitor.site.common import fetch_unchanged_run, generate_codebase_context
+from janitor.site.common import (
+    fetch_run_detail,
+    fetch_unchanged_run,
+    generate_codebase_context,
+)
 
 from .conftest import _insert_codebase, _insert_run
 
@@ -88,6 +92,23 @@ async def test_fetch_unchanged_run(aiohttp_client):
         )
         is None
     )
+
+
+async def test_fetch_run_detail_refused_run_id(aiohttp_client):
+    async def handle_run(request):
+        run_id = request.match_info["run_id"]
+        if run_id == "1.5":
+            return web.Response(
+                status=400, text=f'Invalid URL: invalid run id: "{run_id}"'
+            )
+        return web.json_response({"reason": f"no such run: {run_id}"}, status=404)
+
+    app = web.Application()
+    app.router.add_get("/runs/{run_id}", handle_run)
+    client = await aiohttp_client(app)
+    runner_url = str(client.make_url("/"))
+    assert await fetch_run_detail(client.session, runner_url, "1.5") is None
+    assert await fetch_run_detail(client.session, runner_url, "12345") is None
 
 
 async def test_generate_codebase_context(aiohttp_client, db, con):

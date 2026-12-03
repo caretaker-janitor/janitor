@@ -426,8 +426,7 @@ async def handle_queue(request):
     url = URL(request.app["runner_url"]) / "queue"
     span = aiozipkin.request_span(request)
     with span.new_child("runner:queue"):
-        async with request.app["http_client_session"].get(url, params=params) as resp:
-            return web.json_response(await resp.json(), status=resp.status)
+        return await request_backend(request, "GET", url, "runner", params=params)
 
 
 @docs(
@@ -476,7 +475,7 @@ async def serve_run_diff(request, run_id):
     url = URL(request.app["runner_url"]) / "runs" / run_id
     with span.new_child("runner:get-run"):
         async with request.app["http_client_session"].get(url) as resp:
-            if resp.status == 404:
+            if resp.status in (400, 404):
                 raise web.HTTPNotFound(text=f"no run {run_id}")
             resp.raise_for_status()
             run = await resp.json()
@@ -609,7 +608,7 @@ async def handle_run_logs(request):
     url = URL(request.app["runner_url"]) / "log" / run_id
     try:
         async with request.app["http_client_session"].get(url) as resp:
-            if resp.status == 404:
+            if resp.status in (400, 404):
                 raise web.HTTPNotFound(text=f"No such run: {run_id}")
             if resp.status != 200:
                 logging.warning(

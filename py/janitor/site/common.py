@@ -220,7 +220,8 @@ async def fetch_run_detail(client, runner_url: str, run_id: str):
     """Fetch a run's detail from the runner, shaped like `get_run`."""
     url = URL(runner_url) / "runs" / run_id
     async with client.get(url) as resp:
-        if resp.status == 404:
+        # The runner answers 400 for a run id it cannot parse.
+        if resp.status in (400, 404):
             return None
         resp.raise_for_status()
         data = await resp.json()
