@@ -507,6 +507,49 @@ async def test_review_without_oauth2_provider_is_not_qa_review(aiohttp_client, d
     assert [tuple(row) for row in rows] == [("r1", "alice@example.com", "approved")]
 
 
+async def test_review_unknown_run(aiohttp_client, db):
+    runner_calls = []
+
+    async def handle_run_post(request):
+        run_id = request.match_info["run_id"]
+        runner_calls.append(run_id)
+        if "." in run_id:
+            return web.Response(
+                status=400, text=f'Invalid URL: invalid run id: "{run_id}"'
+            )
+        return web.json_response({"reason": f"no such run: {run_id}"}, status=404)
+
+    runner_app = web.Application()
+    runner_app.router.add_post("/runs/{run_id}", handle_run_post)
+    runner_client = await aiohttp_client(runner_app)
+
+    got = []
+    for groups in (["qa"], []):
+        client = await create_client(
+            aiohttp_client,
+            db,
+            runner_url=str(runner_client.make_url("/")),
+            user={"email": "alice@example.com", "groups": groups},
+            config='oauth2_provider { client_id: "site" qa_reviewer_group: "qa" }',
+        )
+        for run_id, verdict in [
+            ("missing-run", "approved"),
+            ("r.5", "approved"),
+            ("missing-run", "reschedule"),
+        ]:
+            resp = await client.post(f"/run/{run_id}", data={"verdict": verdict})
+            got.append((groups, run_id, verdict, resp.status, await resp.text()))
+    assert got == [
+        (["qa"], "missing-run", "approved", 404, "no run missing-run"),
+        (["qa"], "r.5", "approved", 404, "no run r.5"),
+        (["qa"], "missing-run", "reschedule", 404, "no run missing-run"),
+        ([], "missing-run", "approved", 404, "no run missing-run"),
+        ([], "r.5", "approved", 404, "no run r.5"),
+        ([], "missing-run", "reschedule", 404, "no run missing-run"),
+    ]
+    assert runner_calls == ["missing-run", "r.5"]
+
+
 async def test_run(aiohttp_client, db):
     async def handle_run(request):
         if request.match_info["run_id"] != "r1":

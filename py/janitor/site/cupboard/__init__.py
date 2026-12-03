@@ -342,7 +342,7 @@ class ReviewQuerySchema(Schema):
 @routes.post("/cupboard/review", name="cupboard-review-post")
 @use_kwargs(ReviewPostSchema(), locations=("form",))
 async def handle_review_post(request, required_only, publishable_only, **form):
-    from ...review import store_review
+    from ...review import RunNotFound, store_review
     from .review import generate_review
 
     check_logged_in(request)
@@ -351,20 +351,26 @@ async def handle_review_post(request, required_only, publishable_only, **form):
     async with request.app["pool"].acquire() as conn:
         if "verdict" in form:
             verdict, review_comment = parse_review_form(form)
+            run_id = post.get("run_id")
+            if not run_id:
+                raise web.HTTPBadRequest(text="no run_id in the form")
             try:
                 user = request["user"]["email"]
             except KeyError:
                 user = request["user"]["name"]
-            await store_review(
-                conn,
-                request.app["http_client_session"],
-                request.app["runner_url"],
-                post["run_id"],
-                verdict=verdict,
-                comment=review_comment,
-                reviewer=user,
-                is_qa_reviewer=is_qa_reviewer(request),
-            )
+            try:
+                await store_review(
+                    conn,
+                    request.app["http_client_session"],
+                    request.app["runner_url"],
+                    run_id,
+                    verdict=verdict,
+                    comment=review_comment,
+                    reviewer=user,
+                    is_qa_reviewer=is_qa_reviewer(request),
+                )
+            except RunNotFound as e:
+                raise web.HTTPNotFound(text=f"no run {run_id}") from e
         text = await generate_review(
             conn,
             request,

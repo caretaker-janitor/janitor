@@ -12,7 +12,12 @@ from janitor.config import read_string as read_config_string
 from janitor.site import TEMPLATE_ENV
 from janitor.site.cupboard import create_app, parse_review_form
 
-from .test_cupboard import _insert_codebase, _insert_run, _user_middleware
+from .test_cupboard import (
+    _insert_codebase,
+    _insert_run,
+    _user_middleware,
+    create_client,
+)
 
 REVIEWER = {"email": "reviewer@example.com", "name": "Reviewer", "groups": []}
 
@@ -145,6 +150,65 @@ async def test_review_post_publishable_only_unchecked(aiohttp_client, db):
     assert await resp.json() == {
         "verdict": ["Must be one of: Approve, Reject, Reschedule, Abstain."]
     }
+
+
+async def test_review_post_unknown_run(aiohttp_client, db):
+    runner_calls = []
+
+    async def handle_run_post(request):
+        run_id = request.match_info["run_id"]
+        runner_calls.append(run_id)
+        return web.json_response({"reason": f"no such run: {run_id}"}, status=404)
+
+    runner_app = web.Application()
+    runner_app.router.add_post("/runs/{run_id}", handle_run_post)
+    runner_client = await aiohttp_client(runner_app)
+
+    got = []
+    for groups in (["qa"], []):
+        client = await create_client(
+            aiohttp_client,
+            db,
+            user={"email": "reviewer@example.com", "groups": groups},
+            config='oauth2_provider { qa_reviewer_group: "qa" }\n',
+            runner_url=str(runner_client.make_url("/")),
+        )
+        for data in [
+            {"run_id": "missing-run", "verdict": "Approve"},
+            {"run_id": "missing-run", "verdict": "Reschedule"},
+            {"verdict": "Approve"},
+        ]:
+            resp = await client.post("/cupboard/review", data=data)
+            got.append((groups, data, resp.status, await resp.text()))
+    assert got == [
+        (
+            ["qa"],
+            {"run_id": "missing-run", "verdict": "Approve"},
+            404,
+            "no run missing-run",
+        ),
+        (
+            ["qa"],
+            {"run_id": "missing-run", "verdict": "Reschedule"},
+            404,
+            "no run missing-run",
+        ),
+        (["qa"], {"verdict": "Approve"}, 400, "no run_id in the form"),
+        (
+            [],
+            {"run_id": "missing-run", "verdict": "Approve"},
+            404,
+            "no run missing-run",
+        ),
+        (
+            [],
+            {"run_id": "missing-run", "verdict": "Reschedule"},
+            404,
+            "no run missing-run",
+        ),
+        ([], {"verdict": "Approve"}, 400, "no run_id in the form"),
+    ]
+    assert runner_calls == ["missing-run"]
 
 
 def test_parse_review_form_reschedule():

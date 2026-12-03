@@ -16,9 +16,15 @@
 
 from typing import Optional
 
+import asyncpg
+from aiohttp import ClientResponseError
 from yarl import URL
 
 from .schedule import do_schedule
+
+
+class RunNotFound(Exception):
+    """The run to review does not exist."""
 
 
 async def store_review(
@@ -38,6 +44,8 @@ async def store_review(
             run = await conn.fetchrow(
                 "SELECT campaign, codebase FROM run WHERE id = $1", run_id
             )
+            if run is None:
+                raise RunNotFound(run_id)
             await do_schedule(
                 conn,
                 campaign=run["campaign"],
@@ -48,19 +56,30 @@ async def store_review(
             )
 
         if verdict != "abstained" and is_qa_reviewer:
-            async with session.post(
-                URL(runner_url) / "runs" / run_id,
-                json={"publish_status": verdict},
-                raise_for_status=True,
-            ):
-                pass
-        await conn.execute(
-            "INSERT INTO review (run_id, comment, reviewer, verdict) VALUES "
-            " ($1, $2, $3, $4) ON CONFLICT (run_id, reviewer) "
-            "DO UPDATE SET verdict = EXCLUDED.verdict, comment = EXCLUDED.comment, "
-            "reviewed_at = NOW()",
-            run_id,
-            comment,
-            reviewer,
-            verdict,
-        )
+            try:
+                async with session.post(
+                    URL(runner_url) / "runs" / run_id,
+                    json={"publish_status": verdict},
+                    raise_for_status=True,
+                ):
+                    pass
+            except ClientResponseError as e:
+                # The runner answers 400 for a run id it cannot parse.
+                if e.status not in (400, 404):
+                    raise
+                raise RunNotFound(run_id) from e
+        try:
+            await conn.execute(
+                "INSERT INTO review (run_id, comment, reviewer, verdict) VALUES "
+                " ($1, $2, $3, $4) ON CONFLICT (run_id, reviewer) "
+                "DO UPDATE SET verdict = EXCLUDED.verdict, comment = EXCLUDED.comment, "
+                "reviewed_at = NOW()",
+                run_id,
+                comment,
+                reviewer,
+                verdict,
+            )
+        except asyncpg.ForeignKeyViolationError as e:
+            if e.constraint_name != "review_run_id_fkey":
+                raise
+            raise RunNotFound(run_id) from e
