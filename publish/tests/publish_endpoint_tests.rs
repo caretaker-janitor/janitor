@@ -1521,9 +1521,47 @@ test_with_database! {
 
 test_with_database! {
     schema = Core;
-    async fn refresh_status_only_refreshes_recorded_proposals(test_db: TestDatabase) {
+    async fn refresh_status_only_refreshes_proposals_opened_by_bot(test_db: TestDatabase) {
+        // A stub GitLab: merge request 1 was opened by the bot, 2 is forbidden
+        // and 3 was opened by someone else.
+        let stub = axum::Router::new().fallback(|uri: axum::http::Uri| async move {
+            use axum::response::IntoResponse;
+            let json = |v: serde_json::Value| axum::Json(v).into_response();
+            match uri.path() {
+                "/api/v4/user" => json(serde_json::json!({"username": "bot"})),
+                "/api/v4/projects/team%2Fpkg" => {
+                    json(serde_json::json!({"path_with_namespace": "team/pkg"}))
+                }
+                "/api/v4/projects/team%2Fpkg/merge_requests/1" => {
+                    json(serde_json::json!({"author": {"username": "bot"}}))
+                }
+                "/api/v4/projects/team%2Fpkg/merge_requests/2" => {
+                    StatusCode::FORBIDDEN.into_response()
+                }
+                "/api/v4/projects/team%2Fpkg/merge_requests/3" => {
+                    json(serde_json::json!({"author": {"username": "someone"}}))
+                }
+                _ => StatusCode::NOT_FOUND.into_response(),
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gitlab = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, stub).await.unwrap() });
+        let env = breezyshim::testing::TestEnv::new();
+        std::fs::write(
+            env.home_dir.join(".python-gitlab.cfg"),
+            format!("[stub]\nurl = {}\nprivate_token = token\n", gitlab),
+        )
+        .unwrap();
+        // Only the GitLab plugin, the Launchpad one needs launchpadlib.
+        let has_get_author = pyo3::Python::attach(|py| {
+            use pyo3::prelude::*;
+            py.import("breezy.plugins.gitlab").unwrap();
+            let forge = py.import("breezy.forge").unwrap();
+            forge.getattr("MergeProposal").unwrap().hasattr("get_author").unwrap()
+        });
+
         let recorded = "https://example.invalid/proposal/1";
-        let unrecorded = "https://example.invalid/proposal/2";
         sqlx::query("INSERT INTO merge_proposal (url, status) VALUES ($1, 'open')")
             .bind(recorded)
             .execute(test_db.pool())
@@ -1531,12 +1569,18 @@ test_with_database! {
             .unwrap();
         let app = build_app(test_db.pool().clone()).await;
 
+        let mr = |id: u32| format!("{}/team/pkg/-/merge_requests/{}", gitlab, id);
+        // Breezy 3.3 has no MergeProposal.get_author(), so the forge is not asked.
+        let asked = |status| if has_get_author { status } else { StatusCode::NOT_FOUND };
         for (url, expected) in [
-            (recorded, StatusCode::ACCEPTED),
-            (unrecorded, StatusCode::NOT_FOUND),
+            ("https://example.invalid/proposal/2".to_string(), StatusCode::NOT_FOUND),
+            (mr(2), asked(StatusCode::INTERNAL_SERVER_ERROR)),
+            (mr(3), StatusCode::NOT_FOUND),
+            (mr(1), asked(StatusCode::ACCEPTED)),
+            (recorded.to_string(), StatusCode::ACCEPTED),
         ] {
             let body = url::form_urlencoded::Serializer::new(String::new())
-                .append_pair("url", url)
+                .append_pair("url", &url)
                 .finish();
             let req = Request::builder()
                 .method("POST")

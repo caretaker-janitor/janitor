@@ -1928,7 +1928,8 @@ struct RefreshStatusForm {
         (status = 202, description = "Refresh was started", body = String, content_type = "text/plain"),
         (status = 400, description = "Invalid URL", body = ErrorResponse),
         (status = 404, description = "No such merge proposal", body = NotFoundResponse),
-        (status = 500, description = "Database error", body = ErrorResponse),
+        (status = 500, description = "Database or forge error", body = ErrorResponse),
+        (status = 503, description = "Unable to reach the forge", body = ErrorResponse),
     )
 )]
 async fn refresh_status(
@@ -1952,11 +1953,55 @@ async fn refresh_status(
     {
         Ok(Some(_)) => {}
         Ok(None) => {
-            return not_found(NotFoundResponse {
-                reason: "No such merge proposal".to_string(),
-                url: Some(url.to_string()),
-                ..Default::default()
+            let check_url = url.clone();
+            let opened_by_bot = tokio::task::spawn_blocking(move || {
+                // Breezy 3.3 cannot tell who opened a proposal.
+                let has_get_author = pyo3::Python::attach(|py| {
+                    use pyo3::prelude::*;
+                    let forge = py.import("breezy.forge")?;
+                    forge.getattr("MergeProposal")?.hasattr("get_author")
+                })?;
+                if !has_get_author {
+                    return Ok(false);
+                }
+                for forge in breezyshim::forge::iter_forge_instances() {
+                    let mp = match forge.get_proposal_by_url(&check_url) {
+                        Ok(mp) => mp,
+                        Err(BrzError::UnsupportedForge(..)) => continue,
+                        Err(e) => return Err(e),
+                    };
+                    let author = mp.get_author()?;
+                    return Ok(author.is_some() && forge.get_current_user()? == author);
+                }
+                Ok(false)
             });
+            match opened_by_bot.await {
+                Ok(Ok(true)) => {}
+                Ok(Ok(false))
+                | Ok(Err(BrzError::UnexpectedHttpStatus { code: 404, .. }))
+                | Ok(Err(BrzError::NoSuchProject(..))) => {
+                    return not_found(NotFoundResponse {
+                        reason: "No such merge proposal".to_string(),
+                        url: Some(url.to_string()),
+                        ..Default::default()
+                    });
+                }
+                Ok(Err(e @ (BrzError::ConnectionError(..) | BrzError::Timeout))) => {
+                    log::warn!("Unable to reach the forge for {}: {}", url, e);
+                    return error_response(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "Unable to reach the forge",
+                    );
+                }
+                Ok(Err(e)) => {
+                    log::error!("Unable to check who opened {}: {}", url, e);
+                    return error_response(StatusCode::INTERNAL_SERVER_ERROR, "Forge error");
+                }
+                Err(e) => {
+                    log::error!("Task join error checking {}: {}", url, e);
+                    return error_response(StatusCode::INTERNAL_SERVER_ERROR, "Internal error");
+                }
+            }
         }
         Err(e) => {
             log::error!("Error looking up merge proposal {}: {}", url, e);
