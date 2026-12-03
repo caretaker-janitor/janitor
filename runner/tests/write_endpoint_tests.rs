@@ -473,6 +473,96 @@ async fn post_schedule_missing_campaign_returns_400() {
     assert_eq!(body["reason"], "missing campaign");
 }
 
+/// `POST /schedule` and `POST /schedule-control` for a codebase that
+/// does not exist return 404 and queue nothing.
+#[tokio::test]
+async fn post_schedule_unknown_codebase_returns_404() {
+    let Some((app, state)) = setup_with_campaign().await else {
+        eprintln!("skipping: no test resources");
+        return;
+    };
+
+    for (uri, body) in [
+        (
+            "/schedule",
+            json!({"codebase": "no-such-codebase", "campaign": "test-campaign"}),
+        ),
+        (
+            "/schedule-control",
+            json!({"codebase": "no-such-codebase", "main_branch_revision": "rev"}),
+        ),
+    ] {
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(uri)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let response = app.clone().oneshot(req).await.unwrap();
+
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{uri}");
+        let body = get_body(response).await;
+        assert_eq!(body["reason"], "Codebase not found", "{uri}");
+    }
+
+    let queued: i64 = sqlx::query_scalar("SELECT count(*) FROM queue")
+        .fetch_one(state.database.pool())
+        .await
+        .unwrap();
+    assert_eq!(queued, 0);
+}
+
+/// An `offset` that takes the queue priority past the range of a
+/// bigint gets 400 from `POST /schedule` and `POST /schedule-control`.
+#[tokio::test]
+async fn post_schedule_offset_out_of_range_returns_400() {
+    let Some((app, state)) = setup_with_campaign().await else {
+        eprintln!("skipping: no test resources");
+        return;
+    };
+
+    let pool = state.database.pool().clone();
+    insert_codebase(&pool, "sched-offset-cb").await;
+
+    let post = |uri: &'static str, body: Value| {
+        let app = app.clone();
+        async move {
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri(uri)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let response = app.oneshot(req).await.unwrap();
+            let status = response.status();
+            (status, get_body(response).await)
+        }
+    };
+
+    // Puts the lowest queue priority at 1, so the largest offset overflows.
+    let (status, body) = post(
+        "/schedule",
+        json!({"codebase": "sched-offset-cb", "campaign": "test-campaign", "offset": 1.0}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    for (uri, body) in [
+        (
+            "/schedule",
+            json!({"codebase": "sched-offset-cb", "campaign": "test-campaign", "offset": 9.3e18}),
+        ),
+        (
+            "/schedule-control",
+            json!({"codebase": "sched-offset-cb", "main_branch_revision": "rev", "offset": 9.3e18}),
+        ),
+    ] {
+        let (status, body) = post(uri, body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {body}");
+        assert_eq!(body["reason"], "Offset out of range", "{uri}");
+    }
+}
+
 /// `POST /runs/{id}` on an unknown run returns 404 with a
 /// `{reason}` body.
 #[tokio::test]

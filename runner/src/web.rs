@@ -71,6 +71,22 @@ fn db_error() -> Response {
     error(StatusCode::INTERNAL_SERVER_ERROR, "Database error")
 }
 
+/// Response for a scheduling failure caused by the request itself: a
+/// codebase that does not exist, or an offset that overflows the queue
+/// priority.
+fn schedule_request_error(e: &janitor::schedule::Error) -> Option<Response> {
+    let janitor::schedule::Error::SqlError(sqlx::Error::Database(db_err)) = e else {
+        return None;
+    };
+    if db_err.constraint() == Some("queue_codebase_fkey") {
+        Some(reason(StatusCode::NOT_FOUND, "Codebase not found"))
+    } else if db_err.code().as_deref() == Some("22003") {
+        Some(reason(StatusCode::BAD_REQUEST, "Offset out of range"))
+    } else {
+        None
+    }
+}
+
 /// Extract avoided hosts from configuration: any archive mirror URI
 /// that looks restricted/internal has its host added to the block
 /// list, so the assignment loop skips codebases hosted there.
@@ -232,8 +248,8 @@ async fn queue_position(
     request_body = ScheduleControlRequest,
     responses(
         (status = 200, description = "Control run scheduled", body = ScheduleControlResponse),
-        (status = 400, description = "Invalid request or candidate unavailable", body = ReasonResponse),
-        (status = 404, description = "Run not found", body = ReasonResponse),
+        (status = 400, description = "Invalid request, offset out of range or candidate unavailable", body = ReasonResponse),
+        (status = 404, description = "Run or codebase not found", body = ReasonResponse),
         (status = 500, description = "Database or scheduling error", body = ErrorResponse),
     )
 )]
@@ -312,10 +328,10 @@ async fn schedule_control(
         Err(janitor::schedule::Error::CandidateUnavailable { .. }) => {
             reason(StatusCode::BAD_REQUEST, "Candidate not available")
         }
-        Err(e) => {
+        Err(e) => schedule_request_error(&e).unwrap_or_else(|| {
             log::error!("do_schedule_control failed for {}: {}", codebase, e);
             error(StatusCode::INTERNAL_SERVER_ERROR, "Schedule error")
-        }
+        }),
     }
 }
 
@@ -330,8 +346,8 @@ async fn schedule_control(
     request_body = ScheduleRequest,
     responses(
         (status = 200, description = "Run scheduled", body = ScheduleResponse),
-        (status = 400, description = "Invalid request or candidate unavailable", body = ReasonResponse),
-        (status = 404, description = "Run not found", body = ReasonResponse),
+        (status = 400, description = "Invalid request, offset out of range or candidate unavailable", body = ReasonResponse),
+        (status = 404, description = "Run or codebase not found", body = ReasonResponse),
         (status = 500, description = "Database or scheduling error", body = ErrorResponse),
     )
 )]
@@ -459,10 +475,10 @@ async fn schedule(
         Err(janitor::schedule::Error::CandidateUnavailable { .. }) => {
             reason(StatusCode::BAD_REQUEST, "Candidate not available")
         }
-        Err(e) => {
+        Err(e) => schedule_request_error(&e).unwrap_or_else(|| {
             log::error!("do_schedule failed for {}/{}: {}", campaign, codebase, e);
             error(StatusCode::INTERNAL_SERVER_ERROR, "Schedule error")
-        }
+        }),
     }
 }
 
