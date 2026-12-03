@@ -58,6 +58,55 @@ fn set_memory_limit(limit_mb: u64) {
     }
 }
 
+/// Read the child's stdout and stderr to the end and wait for it to exit.
+///
+/// Unlike `Child::wait_with_output` this only borrows the child, so the
+/// caller can still kill and reap it when a timeout fires.
+async fn wait_with_output(
+    child: &mut tokio::process::Child,
+) -> std::io::Result<std::process::Output> {
+    use tokio::io::AsyncReadExt;
+
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let read_stdout = async {
+        if let Some(pipe) = stdout_pipe.as_mut() {
+            pipe.read_to_end(&mut stdout).await?;
+        }
+        Ok::<_, std::io::Error>(())
+    };
+    let read_stderr = async {
+        if let Some(pipe) = stderr_pipe.as_mut() {
+            pipe.read_to_end(&mut stderr).await?;
+        }
+        Ok::<_, std::io::Error>(())
+    };
+    let (status, (), ()) = tokio::try_join!(child.wait(), read_stdout, read_stderr)?;
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+/// Remove diffoscope's TMPDIR, off the async runtime as it can hold
+/// gigabytes of unpacked files.
+async fn remove_tmpdir(tmpdir: tempfile::TempDir) {
+    let path = tmpdir.path().to_path_buf();
+    let err = match tokio::task::spawn_blocking(move || tmpdir.close()).await {
+        Ok(Ok(())) => return,
+        Ok(Err(e)) => e.to_string(),
+        Err(e) => e.to_string(),
+    };
+    warn!(
+        "Failed to remove diffoscope temporary directory {}: {}",
+        path.display(),
+        err
+    );
+}
+
 async fn run_diffoscope_one(
     old_binary: &str,
     new_binary: &str,
@@ -75,8 +124,18 @@ async fn run_diffoscope_one(
         new_binary.to_string(),
     ]);
 
+    // diffoscope removes its own temporary files when it exits by itself,
+    // also after a MemoryError or a SIGTERM, but not when it is killed with
+    // SIGKILL, as on timeout below. Those files are the unpacked contents of
+    // the packages, so give each run a private TMPDIR and remove it whatever
+    // the outcome.
+    let tmpdir = tempfile::Builder::new()
+        .prefix("janitor-differ-diffoscope")
+        .tempdir()?;
+
     let mut cmd = tokio::process::Command::new(&args[0]);
     cmd.args(&args[1..]);
+    cmd.env("TMPDIR", tmpdir.path());
     cmd.stdin(std::process::Stdio::null());
     cmd.stdout(std::process::Stdio::piped());
     cmd.stderr(std::process::Stdio::piped());
@@ -91,27 +150,36 @@ async fn run_diffoscope_one(
         }
     }
 
-    let child = cmd.spawn()?;
+    let mut child = cmd.spawn()?;
     let pid = child.id();
     debug!("Spawned diffoscope: pid={:?} args={:?}", pid, args);
 
     let output = match timeout {
         Some(secs) => {
             let dur = std::time::Duration::from_secs_f64(secs);
-            match tokio::time::timeout(dur, child.wait_with_output()).await {
-                Ok(res) => res?,
+            match tokio::time::timeout(dur, wait_with_output(&mut child)).await {
+                Ok(res) => res.map_err(DiffoscopeError::from),
                 Err(_) => {
                     if let Some(pid) = pid {
                         use nix::sys::signal::{killpg, Signal};
                         use nix::unistd::Pid;
                         let _ = killpg(Pid::from_raw(pid as i32), Signal::SIGKILL);
                     }
-                    return Err(DiffoscopeError::Timeout);
+                    // Reap diffoscope, so that it no longer writes to its
+                    // TMPDIR when that is removed.
+                    if let Err(e) = child.wait().await {
+                        warn!("Failed to wait for diffoscope after killing it: {}", e);
+                    }
+                    Err(DiffoscopeError::Timeout)
                 }
             }
         }
-        None => child.wait_with_output().await?,
+        None => wait_with_output(&mut child)
+            .await
+            .map_err(DiffoscopeError::from),
     };
+    remove_tmpdir(tmpdir).await;
+    let output = output?;
 
     match output.status.code() {
         Some(0) => Ok(None),
@@ -443,6 +511,79 @@ mod tests {
                 }]
             }
         );
+    }
+
+    /// A stand-in for diffoscope that writes its TMPDIR to `marker`, leaves
+    /// an unpacked file there as diffoscope does, and then runs `then`.
+    fn fake_diffoscope(marker: &std::path::Path, then: &str) -> String {
+        format!(
+            "sh -c 'echo \"$TMPDIR\" > {}; mkdir \"$TMPDIR/diffoscope_x\"; \
+             echo data > \"$TMPDIR/diffoscope_x/data.tar\"; {then}' sh",
+            marker.display()
+        )
+    }
+
+    /// The TMPDIR the stand-in saw. It must be a fresh directory inside the
+    /// differ's own temporary directory.
+    fn tmpdir_seen(marker: &std::path::Path) -> PathBuf {
+        let seen = PathBuf::from(std::fs::read_to_string(marker).unwrap().trim_end());
+        assert_eq!(seen.parent(), Some(std::env::temp_dir().as_path()));
+        seen
+    }
+
+    async fn run_fake(command: &str, timeout: Option<f64>) -> DiffoscopeError {
+        run_diffoscope(
+            &[("old", "old.deb")],
+            &[("new", "new.deb")],
+            timeout,
+            None,
+            Some(command),
+        )
+        .await
+        .unwrap_err()
+    }
+
+    #[tokio::test]
+    async fn run_diffoscope_removes_tmpdir_after_timeout() {
+        let td = tempfile::tempdir().unwrap();
+        let marker = td.path().join("tmpdir");
+        // The background sleep stands for a tool that diffoscope runs.
+        let command = fake_diffoscope(&marker, "sleep 60 & wait");
+        let start = std::time::Instant::now();
+        let err = run_fake(&command, Some(2.0)).await;
+        assert!(matches!(err, DiffoscopeError::Timeout), "{err:?}");
+        assert!(start.elapsed() < std::time::Duration::from_secs(30));
+        let seen = tmpdir_seen(&marker);
+        assert!(!seen.exists(), "{} was left behind", seen.display());
+    }
+
+    #[tokio::test]
+    async fn run_diffoscope_removes_tmpdir_after_kill() {
+        let td = tempfile::tempdir().unwrap();
+        let marker = td.path().join("tmpdir");
+        // As if the kernel's OOM killer had picked diffoscope.
+        let command = fake_diffoscope(&marker, "kill -KILL $$");
+        let err = run_fake(&command, None).await;
+        assert!(
+            matches!(&err, DiffoscopeError::Other(m) if m.starts_with("diffoscope killed by signal")),
+            "{err:?}"
+        );
+        let seen = tmpdir_seen(&marker);
+        assert!(!seen.exists(), "{} was left behind", seen.display());
+    }
+
+    #[tokio::test]
+    async fn run_diffoscope_removes_tmpdir_after_failure() {
+        let td = tempfile::tempdir().unwrap();
+        let marker = td.path().join("tmpdir");
+        let command = fake_diffoscope(&marker, "echo \"Something failed.\" >&2; exit 2");
+        let err = run_fake(&command, None).await;
+        assert!(
+            matches!(&err, DiffoscopeError::Other(m) if m.contains("Something failed.")),
+            "{err:?}"
+        );
+        let seen = tmpdir_seen(&marker);
+        assert!(!seen.exists(), "{} was left behind", seen.display());
     }
 
     fn sample_diff() -> DiffoscopeOutput {
