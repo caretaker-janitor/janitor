@@ -1670,6 +1670,12 @@ mod tests {
                 None,
             ),
             (
+                diffoscope::DiffoscopeError::OutOfMemory.into(),
+                StatusCode::INSUFFICIENT_STORAGE,
+                "diff-command-memory-error",
+                None,
+            ),
+            (
                 Error::ContentNegotiationFailed {
                     offered: "text/plain".into(),
                 },

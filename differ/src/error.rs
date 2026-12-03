@@ -57,7 +57,7 @@ pub enum Error {
     DatabaseUnavailable(#[source] janitor::database::DatabaseError),
 
     #[error(transparent)]
-    Diffoscope(#[from] crate::diffoscope::DiffoscopeError),
+    Diffoscope(crate::diffoscope::DiffoscopeError),
 
     #[error(transparent)]
     Artifacts(#[from] janitor::artifacts::Error),
@@ -67,6 +67,17 @@ pub enum Error {
 
     #[error(transparent)]
     Json(#[from] serde_json::Error),
+}
+
+impl From<crate::diffoscope::DiffoscopeError> for Error {
+    fn from(e: crate::diffoscope::DiffoscopeError) -> Self {
+        match e {
+            crate::diffoscope::DiffoscopeError::OutOfMemory => {
+                Error::DiffCommandMemoryError("diffoscope")
+            }
+            e => Error::Diffoscope(e),
+        }
+    }
 }
 
 impl From<sqlx::Error> for Error {

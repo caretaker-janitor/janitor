@@ -35,6 +35,8 @@ pub struct DiffoscopeOutput {
 pub enum DiffoscopeError {
     #[error("diffoscope timed out")]
     Timeout,
+    #[error("diffoscope ran out of memory")]
+    OutOfMemory,
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]
@@ -44,6 +46,14 @@ pub enum DiffoscopeError {
     #[error("{0}")]
     Other(String),
 }
+
+// What diffoscope logs before it exits with code 2 on a `MemoryError`, and
+// what a `diff` it runs prints when that runs out of memory under the same
+// limit (diffoscope then fails to parse it and exits with code 2).
+const OUT_OF_MEMORY_MESSAGES: [&str; 2] = [
+    "Out of memory. Diffoscope exiting.",
+    "diff: memory exhausted",
+];
 
 // Mirrors the Python `_set_limits`: cap virtual memory only. Extra
 // limits (RLIMIT_CPU, RLIMIT_NOFILE, ...) would be new behaviour and
@@ -121,6 +131,9 @@ async fn run_diffoscope_one(
         }
         Some(code) => {
             let stderr = String::from_utf8_lossy(&output.stderr);
+            if code == 2 && OUT_OF_MEMORY_MESSAGES.iter().any(|m| stderr.contains(m)) {
+                return Err(DiffoscopeError::OutOfMemory);
+            }
             Err(DiffoscopeError::Other(format!(
                 "diffoscope exited with code {code}: {stderr}"
             )))
@@ -443,6 +456,35 @@ mod tests {
                 }]
             }
         );
+    }
+
+    #[tokio::test]
+    async fn run_diffoscope_tells_out_of_memory_from_other_failures() {
+        // Stand-ins for diffoscope that fail the way it does, with code 2.
+        for (stderr, out_of_memory) in [
+            ("Out of memory. Diffoscope exiting.", true),
+            (
+                "ValueError: Unable to parse diff headers: b'diff: memory exhausted'",
+                true,
+            ),
+            ("No space left on device. Diffoscope exiting.", false),
+        ] {
+            let command = format!("sh -c 'echo \"$1\" >&2; exit 2' diffoscope \"{stderr}\"");
+            let err = run_diffoscope(
+                &[("old", "/dev/null")],
+                &[("new", "/dev/null")],
+                None,
+                None,
+                Some(&command),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                matches!(err, DiffoscopeError::OutOfMemory),
+                out_of_memory,
+                "{err:?}"
+            );
+        }
     }
 
     fn sample_diff() -> DiffoscopeOutput {
