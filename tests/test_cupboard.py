@@ -1351,7 +1351,12 @@ async def test_service_shares_site_sessions(
             await conn.execute(
                 "INSERT INTO site_session (id, userinfo) VALUES ($1, $2)",
                 "some-session",
-                {"name": "Alice", "groups": []},
+                {"sub": "alice", "name": "Alice", "groups": []},
+            )
+            await conn.execute(
+                "INSERT INTO site_user (sub, userinfo) VALUES ($1, $2)",
+                "alice",
+                {"sub": "alice", "name": "Alice", "groups": []},
             )
         got = []
         for cookies in [{}, {"session_id": "some-session"}]:

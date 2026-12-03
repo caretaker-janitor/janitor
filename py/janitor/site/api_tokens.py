@@ -26,15 +26,21 @@ async def api_token_middleware(request, handler):
         and request["user"] is None
     ):
         async with request.app["pool"].acquire() as conn:
+            # The owner's userinfo as the site keeps it fresh, not the copy
+            # from when the token was made.
             row = await conn.fetchrow(
-                "SELECT userinfo, expires_at < NOW() AS expired "
-                "FROM site_api_token WHERE hash = $1",
+                "SELECT site_user.userinfo, expires_at < NOW() AS expired "
+                "FROM site_api_token "
+                "LEFT JOIN site_user ON site_user.sub = site_api_token.owner "
+                "WHERE hash = $1",
                 token_hash(authorization.removeprefix("Bearer ")),
             )
         if row is None:
             raise web.HTTPUnauthorized(text="invalid token")
         if row["expired"]:
             raise web.HTTPUnauthorized(text="token expired")
+        if row["userinfo"] is None:
+            raise web.HTTPUnauthorized(text="token owner must log in again")
         request["user"] = row["userinfo"]
     return await handler(request)
 

@@ -172,6 +172,14 @@ permissions to a select group at the provider.
 - Members of `admin_group` can also manage workers, runs, merge proposals
   and publishing.
 
+The site asks the provider for each logged-in user's groups again every
+five minutes, with the refresh token it got at login, and the cupboard
+reads what the site stored. A change of groups at the provider reaches
+the sessions and API tokens of both within six minutes. A user whose
+grant the provider no longer accepts, or who got no refresh token at
+login, is logged out in that time. If the provider cannot be reached, the
+groups stay as they were until it can.
+
 `client_id`/`client_secret` can go directly in `oauth2_provider`, or be left
 out and set via the `OAUTH2_CLIENT_ID`/`OAUTH2_CLIENT_SECRET` environment
 variables instead, which are used as a fallback if the config fields are empty.

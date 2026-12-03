@@ -38,6 +38,12 @@ from . import create_background_task
 # Seconds a user has to log in at the provider before the login cookies are gone.
 LOGIN_STATE_MAX_AGE = 10 * 60
 
+# Seconds the site trusts a user's groups before it asks the provider again.
+USERINFO_MAX_AGE = 5 * 60
+
+# Seconds between the site's checks for users whose groups are older than that.
+USERINFO_REFRESH_INTERVAL = 60
+
 # Module level, so every site app in the process shares it: with more than one
 # app, it shows what the last app to change it set.
 openid_discovery_pending = Gauge(
@@ -68,23 +74,160 @@ def _require_openid_config(request):
     return config
 
 
-def _oauth2_client_setting(request, name):
-    """Return the OAuth2 client_id or client_secret, or raise if it is not set."""
-    value = getattr(request.app["config"].oauth2_provider, name) or os.environ.get(
+def _oauth2_client_value(config, name):
+    """Return the OAuth2 client_id or client_secret, or None if it is not set."""
+    return getattr(config.oauth2_provider, name) or os.environ.get(
         f"OAUTH2_{name.upper()}"
     )
+
+
+def _oauth2_client_setting(request, name):
+    """Return the OAuth2 client_id or client_secret, or raise if it is not set."""
+    value = _oauth2_client_value(request.app["config"], name)
     if not value:
         raise web.HTTPServiceUnavailable(text=f"no OAuth2 {name} configured")
     return value
 
 
+async def _fetch_userinfo(app, access_token):
+    async with app["http_client_session"].get(
+        app["openid_config"]["userinfo_endpoint"],
+        headers={"Authorization": f"Bearer {access_token}"},
+        raise_for_status=True,
+    ) as resp:
+        userinfo = await resp.json()
+    # Some providers send no groups claim, or null; is_admin reads it on every page.
+    userinfo["groups"] = userinfo.get("groups") or []
+    return userinfo
+
+
+async def _refresh_access_token(app, refresh_token, client_id, client_secret):
+    """Return new tokens, or None if the provider no longer accepts the grant."""
+    params = {
+        "grant_type": "refresh_token",
+        "refresh_token": refresh_token,
+        "client_id": client_id,
+        "client_secret": client_secret,
+    }
+    async with app["http_client_session"].post(
+        app["openid_config"]["token_endpoint"], data=params
+    ) as resp:
+        # A refused grant gives invalid_grant (RFC 6749, section 5.2).
+        if resp.status == 400 and (await resp.json()).get("error") == "invalid_grant":
+            return None
+        resp.raise_for_status()
+        return await resp.json()
+
+
+async def refresh_user(app, sub, client_id, client_secret):
+    """Fetch the userinfo of a user from the provider again, if it is stale.
+
+    A user without a refresh token, or whose grant the provider no longer
+    accepts, is logged out. On other errors the stored userinfo stays, and
+    the next try is USERINFO_MAX_AGE later.
+    """
+    async with app.database.acquire() as conn:
+        # With more than one site process, only one asks the provider.
+        row = await conn.fetchrow(
+            "UPDATE site_user SET refreshed = NOW() WHERE sub = $1 "
+            "AND refreshed < NOW() - make_interval(secs => $2) "
+            "RETURNING refresh_token",
+            sub,
+            USERINFO_MAX_AGE,
+        )
+    if row is None:
+        return
+    try:
+        tokens = None
+        if row["refresh_token"] is not None:
+            tokens = await _refresh_access_token(
+                app, row["refresh_token"], client_id, client_secret
+            )
+        if tokens is None:
+            async with app.database.acquire() as conn:
+                # Not if the user logged in again meanwhile.
+                await conn.execute(
+                    "DELETE FROM site_user WHERE sub = $1 "
+                    "AND refresh_token IS NOT DISTINCT FROM $2",
+                    sub,
+                    row["refresh_token"],
+                )
+            return
+        # Some providers spend the old refresh token, so keep the new one
+        # even if the userinfo request fails.
+        if tokens.get("refresh_token"):
+            async with app.database.acquire() as conn:
+                await conn.execute(
+                    "UPDATE site_user SET refresh_token = $2 "
+                    "WHERE sub = $1 AND refresh_token = $3",
+                    sub,
+                    tokens["refresh_token"],
+                    row["refresh_token"],
+                )
+        userinfo = await _fetch_userinfo(app, tokens["access_token"])
+    except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+        logging.warning("Unable to refresh the userinfo of %s: %r", sub, e)
+        return
+    async with app.database.acquire() as conn:
+        await conn.execute(
+            "UPDATE site_user SET userinfo = $2 WHERE sub = $1", sub, userinfo
+        )
+
+
+async def refresh_users(app):
+    """Fetch the userinfo of every user whose stored copy is stale again."""
+    if not app["openid_config"]:
+        # Until discovery works, the stored userinfo is used as it is.
+        return
+    client_id = _oauth2_client_value(app["config"], "client_id")
+    client_secret = _oauth2_client_value(app["config"], "client_secret")
+    if not client_id or not client_secret:
+        logging.warning("No OAuth2 client configured, so users are not refreshed")
+        return
+    async with app.database.acquire() as conn:
+        # Users without a session or API token have nothing left to refresh.
+        # Only stale ones, so a login that commits meanwhile keeps its user.
+        await conn.execute(
+            "DELETE FROM site_user u "
+            "WHERE refreshed < NOW() - make_interval(secs => $1) AND NOT EXISTS "
+            "(SELECT FROM site_session s WHERE s.userinfo->>'sub' = u.sub) "
+            "AND NOT EXISTS (SELECT FROM site_api_token t "
+            "WHERE t.owner = u.sub AND t.expires_at > NOW())",
+            USERINFO_MAX_AGE,
+        )
+        subs = await conn.fetch(
+            "SELECT sub FROM site_user "
+            "WHERE refreshed < NOW() - make_interval(secs => $1)",
+            USERINFO_MAX_AGE,
+        )
+    for row in subs:
+        await refresh_user(app, row["sub"], client_id, client_secret)
+
+
+async def refresh_users_loop(app):
+    while True:
+        await asyncio.sleep(USERINFO_REFRESH_INTERVAL)
+        try:
+            await refresh_users(app)
+        except Exception:
+            logging.exception("Unable to refresh the userinfo of users")
+
+
 @web.middleware
 async def openid_middleware(request, handler):
+    """Log in with the session cookie.
+
+    Both the site and the cupboard read the userinfo that the site keeps
+    fresh in site_user.
+    """
     session_id = request.cookies.get("session_id")
     if session_id is not None:
         async with request.app.database.acquire() as conn:
             userinfo = await conn.fetchval(
-                "SELECT userinfo FROM site_session WHERE id = $1", session_id
+                "SELECT site_user.userinfo FROM site_session "
+                "JOIN site_user ON site_user.sub = site_session.userinfo->>'sub' "
+                "WHERE site_session.id = $1",
+                session_id,
             )
     else:
         userinfo = None
@@ -161,19 +304,21 @@ async def handle_oauth_callback(request):
                 text="Expected bearer token, got {}".format(resp["token_type"]),
             )
         access_token = resp["access_token"]
+        refresh_token = resp.get("refresh_token")
 
     back_url = await _site_path(request, request.cookies.get("back_url", "/")) or "/"
 
-    async with request.app["http_client_session"].get(
-        openid_config["userinfo_endpoint"],
-        headers={"Authorization": f"Bearer {access_token}"},
-        raise_for_status=True,
-    ) as resp:
-        userinfo = await resp.json()
-    # Some providers send no groups claim, or null; is_admin reads it on every page.
-    userinfo["groups"] = userinfo.get("groups") or []
+    userinfo = await _fetch_userinfo(request.app, access_token)
     session_id = str(uuid.uuid4())
     async with request.app.database.acquire() as conn:
+        await conn.execute(
+            "INSERT INTO site_user (sub, userinfo, refresh_token) VALUES ($1, $2, $3) "
+            "ON CONFLICT (sub) DO UPDATE SET userinfo = EXCLUDED.userinfo, "
+            "refresh_token = EXCLUDED.refresh_token, refreshed = NOW()",
+            userinfo["sub"],
+            userinfo,
+            refresh_token,
+        )
         await conn.execute(
             """
 INSERT INTO site_session (id, userinfo) VALUES ($1, $2)
@@ -181,8 +326,6 @@ INSERT INTO site_session (id, userinfo) VALUES ($1, $2)
             session_id,
             userinfo,
         )
-
-    # TODO(jelmer): Store access token / refresh token?
 
     callback_path = request.app.router["oauth2-callback"].url_for()
     resp = web.HTTPFound(back_url)
@@ -321,10 +464,15 @@ def setup_openid(app, oauth2_provider_base_url: Optional[str]):
             ),
             "openid discovery",
         )
+        # Only the site refreshes: the cupboard has no OAuth2 client.
+        refresh_task = create_background_task(
+            refresh_users_loop(app), "refresh userinfo"
+        )
         yield
-        task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await task
+        for t in (task, refresh_task):
+            t.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await t
         openid_discovery_pending.set(0)
 
     app.cleanup_ctx.append(openid_discovery)

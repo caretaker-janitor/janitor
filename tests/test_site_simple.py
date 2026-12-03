@@ -34,6 +34,8 @@ from yarl import URL
 
 from janitor import utcnow
 from janitor.config import read_string as read_config_string
+from janitor.site import openid
+from janitor.site.cupboard.main import create_public_app as create_cupboard_app
 from janitor.site.pkg import generate_done_list
 from janitor.site.simple import create_app, handle_repo_list, main_async
 from janitor.vcs import RemoteBzrVcsManager, RemoteGitVcsManager
@@ -450,7 +452,11 @@ async def test_merge_proposal_without_url_returns_400(
 
 
 async def _start_provider(aiohttp_server, *, userinfo=None):
-    """A local server standing in for the OpenID provider."""
+    """A local server standing in for the OpenID provider.
+
+    Like GitLab, it spends a refresh token when it gives out the next one.
+    An empty userinfo makes the userinfo endpoint fail.
+    """
 
     async def handle_discovery(request):
         base = request.url.origin()
@@ -464,23 +470,33 @@ async def _start_provider(aiohttp_server, *, userinfo=None):
 
     async def handle_token(request):
         form = await request.post()
-        assert (form["grant_type"], form["code"], form["code_verifier"]) == (
-            "authorization_code",
-            "authcode",
-            "myverifier",
-        )
+        issued = request.app["refresh_tokens"]
+        if form["grant_type"] == "refresh_token":
+            if issued[-1:] != [form["refresh_token"]]:
+                return web.json_response({"error": "invalid_grant"}, status=400)
+        else:
+            assert (form["grant_type"], form["code"], form["code_verifier"]) == (
+                "authorization_code",
+                "authcode",
+                "myverifier",
+            )
+        issued.append(f"refresh-{len(issued)}")
         return web.json_response(
             {
                 "token_type": "Bearer",
                 "access_token": "the-access-token",
+                "refresh_token": issued[-1],
             }
         )
 
     async def handle_userinfo(request):
         assert request.headers["Authorization"] == "Bearer the-access-token"
+        if not userinfo:
+            raise web.HTTPServiceUnavailable()
         return web.json_response(userinfo)
 
     provider_app = web.Application()
+    provider_app["refresh_tokens"] = []
     provider_app.router.add_get("/.well-known/openid-configuration", handle_discovery)
     provider_app.router.add_post("/token", handle_token)
     provider_app.router.add_get("/userinfo", handle_userinfo)
@@ -647,6 +663,12 @@ async def _add_session(client, session_id, userinfo):
             session_id,
             userinfo,
         )
+        if "sub" in userinfo:
+            await conn.execute(
+                "INSERT INTO site_user (sub, userinfo) VALUES ($1, $2)",
+                userinfo["sub"],
+                userinfo,
+            )
 
 
 async def _get_session(client, session_id):
@@ -659,9 +681,9 @@ async def _get_session(client, session_id):
 @pytest.mark.parametrize(
     "userinfo, groups",
     [
-        ({"name": "Alice", "email": "alice@example.com"}, []),
-        ({"name": "Alice", "email": "alice@example.com", "groups": None}, []),
-        ({"name": "Alice", "email": "alice@example.com", "groups": ["x"]}, ["x"]),
+        ({"sub": "alice", "name": "Alice", "email": "alice@example.com"}, []),
+        ({"sub": "alice", "name": "Alice", "groups": None}, []),
+        ({"sub": "alice", "name": "Alice", "groups": ["x"]}, ["x"]),
     ],
 )
 async def test_oauth_callback_defaults_missing_groups_claim(
@@ -769,6 +791,66 @@ async def test_api_tokens(aiohttp_client, aiohttp_server, database_location):
     # Deleting a token also deletes the expired ones.
     async with client.app.database.acquire() as conn:
         assert await conn.fetchval("SELECT COUNT(*) FROM site_api_token") == 0
+
+
+async def test_groups_follow_the_provider(
+    aiohttp_client, aiohttp_server, database_location
+):
+    """A group removed or a grant revoked at the provider reaches both services."""
+    userinfo = {"sub": "alice", "groups": ["admins"]}
+    provider = await _start_provider(aiohttp_server, userinfo=userinfo)
+    client = await _openid_site(
+        aiohttp_client, database_location, provider, groups='admin_group: "admins"'
+    )
+    cupboard = await aiohttp_client(
+        create_cupboard_app(
+            client.app["config"],
+            publisher_url="http://localhost:9912/",
+            runner_url="http://localhost:9911/",
+            differ_url="http://localhost:9920/",
+            redis=FakeRedis(),
+        )
+    )
+    session = {"session_id": (await _callback(client)).cookies["session_id"].value}
+    async with client.app.database.acquire() as conn:
+        await conn.execute(
+            "INSERT INTO site_api_token (hash, owner, userinfo, expires_at) "
+            "VALUES ($1, 'alice', $2, NOW() + INTERVAL '1 day')",
+            hashlib.sha256(b"the-token").hexdigest(),
+            userinfo,
+        )
+
+    async def refreshed_statuses():
+        # What the site's background task does once the userinfo is stale.
+        async with client.app.database.acquire() as conn:
+            await conn.execute("UPDATE site_user SET refreshed = '-infinity'")
+        await openid.refresh_users(client.app)
+        # Only an admin gets past check_admin, to the bad form.
+        return [
+            (await app.post(path, data=data, cookies=cookies, headers=headers)).status
+            for app, path, data in [
+                (client, "/api/lintian-fixes/c/foo/publish", {"mode": "x"}),
+                (cupboard, "/cupboard/api/workers", {}),
+            ]
+            for cookies, headers in [
+                (session, {}),
+                ({}, {"Authorization": "Bearer the-token"}),
+            ]
+        ]
+
+    assert await refreshed_statuses() == [400] * 4
+    # The provider spends the refresh token and then fails: the groups stay,
+    # and the next refresh works with the new refresh token.
+    userinfo.clear()
+    assert await refreshed_statuses() == [400] * 4
+    userinfo.update(sub="alice", groups=[])
+    assert await refreshed_statuses() == [401] * 4
+    userinfo["groups"] = ["admins"]
+    assert await refreshed_statuses() == [400] * 4
+    provider.app["refresh_tokens"].clear()
+    assert await refreshed_statuses() == [401] * 4
+    async with client.app.database.acquire() as conn:
+        assert await conn.fetchval("SELECT COUNT(*) FROM site_user") == 0
 
 
 async def test_result_file_log_from_runner(aiohttp_client, database_location):
@@ -908,7 +990,8 @@ async def test_oauth_callback_clears_state_cookie_with_matching_path(
     aiohttp_client, aiohttp_server, database_location
 ):
     provider = await _start_provider(
-        aiohttp_server, userinfo={"email": "alice@example.com", "groups": []}
+        aiohttp_server,
+        userinfo={"sub": "alice", "email": "alice@example.com", "groups": []},
     )
     client = await _openid_site(aiohttp_client, database_location, provider)
     resp = await _callback(client)
@@ -1197,7 +1280,8 @@ async def test_oauth_callback_goes_back_only_to_a_url_the_site_serves(
 ):
     # back_url is a plain cookie, so a request can set it without /login.
     provider = await _start_provider(
-        aiohttp_server, userinfo={"email": "alice@example.com", "groups": []}
+        aiohttp_server,
+        userinfo={"sub": "alice", "email": "alice@example.com", "groups": []},
     )
     client = await _openid_site(aiohttp_client, database_location, provider)
     locations = {}
