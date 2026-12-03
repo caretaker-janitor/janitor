@@ -2284,26 +2284,37 @@ async fn admin_create_worker(
     delete,
     path = "/admin/workers/{name}",
     params(("name" = String, Path, description = "Worker name")),
-    responses((status = 200, description = "Whether the worker was deleted", body = MessageResponse))
+    responses(
+        (status = 200, description = "Worker was deleted", body = MessageResponse),
+        (status = 404, description = "No such worker", body = MessageResponse),
+        (status = 409, description = "Worker still has runs", body = MessageResponse),
+        (status = 500, description = "Worker could not be deleted", body = MessageResponse),
+    )
 )]
 async fn admin_delete_worker(
     State(state): State<Arc<AppState>>,
     Path(name): Path<String>,
 ) -> impl IntoResponse {
-    match state.auth_service.delete_worker(&name).await {
-        Ok(true) => Json(MessageResponse {
-            message: "Worker deleted successfully".to_string(),
-        }),
-        Ok(false) => Json(MessageResponse {
-            message: "Worker not found".to_string(),
-        }),
+    let (status, message) = match state.auth_service.delete_worker(&name).await {
+        Ok(true) => (StatusCode::OK, "Worker deleted successfully"),
+        Ok(false) => (StatusCode::NOT_FOUND, "Worker not found"),
+        Err(crate::auth::AuthError::Database(e))
+            if e.as_database_error()
+                .is_some_and(|e| e.is_foreign_key_violation()) =>
+        {
+            (StatusCode::CONFLICT, "Worker still has runs")
+        }
         Err(e) => {
             log::error!("Failed to delete worker: {}", e);
-            Json(MessageResponse {
-                message: "Failed to delete worker".to_string(),
-            })
+            (StatusCode::INTERNAL_SERVER_ERROR, "Failed to delete worker")
         }
-    }
+    };
+    (
+        status,
+        Json(MessageResponse {
+            message: message.to_string(),
+        }),
+    )
 }
 
 /// Admin endpoint to get security statistics.
@@ -5887,6 +5898,89 @@ distribution {
             (status, String::from_utf8(body.to_vec()).unwrap()),
             (StatusCode::OK, r#"["alpha","beta"]"#.to_string())
         );
+    }
+
+    #[tokio::test]
+    async fn test_admin_delete_worker() {
+        use axum::http::{Method, Request, StatusCode};
+        use tower::ServiceExt;
+        let Ok(Some(db)) = crate::test_utils::TestDatabase::new_optional_with_schema(
+            crate::test_utils::TestSchema::Core,
+        )
+        .await
+        else {
+            eprintln!("Skipping: no Postgres available");
+            return;
+        };
+        sqlx::query(
+            "INSERT INTO worker (name, password) VALUES ('idle-worker', 'x'), ('busy-worker', 'x')",
+        )
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO change_set (id, campaign) VALUES ('cs1', 'mycampaign')")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO codebase (name) VALUES ('foo')")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO run (id, command, start_time, finish_time, result_code, \
+             campaign, change_set, codebase, logfilenames, worker) \
+             VALUES ('run-1', 'cmd', NOW(), NOW(), 'success', 'mycampaign', 'cs1', \
+             'foo', ARRAY[]::text[], 'busy-worker')",
+        )
+        .execute(&db.pool)
+        .await
+        .unwrap();
+        let pool = db.pool.clone();
+        let app = super::app(crate::test_utils::create_test_app_state_without_redis(db));
+        let mut got = Vec::new();
+        for name in ["idle-worker", "no-such-worker", "busy-worker"] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::DELETE)
+                        .uri(format!("/admin/workers/{name}"))
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = resp.status();
+            let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            got.push((name, status, String::from_utf8(body.to_vec()).unwrap()));
+        }
+        assert_eq!(
+            got,
+            vec![
+                (
+                    "idle-worker",
+                    StatusCode::OK,
+                    r#"{"message":"Worker deleted successfully"}"#.to_string()
+                ),
+                (
+                    "no-such-worker",
+                    StatusCode::NOT_FOUND,
+                    r#"{"message":"Worker not found"}"#.to_string()
+                ),
+                (
+                    "busy-worker",
+                    StatusCode::CONFLICT,
+                    r#"{"message":"Worker still has runs"}"#.to_string()
+                ),
+            ]
+        );
+        let left: Vec<String> = sqlx::query_scalar("SELECT name FROM worker ORDER BY name")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(left, vec!["busy-worker".to_string()]);
     }
 
     #[tokio::test]
