@@ -282,6 +282,22 @@ async def test_history(aiohttp_client, db):
     assert resp.status == 200
 
 
+@pytest.mark.parametrize(
+    "runner_status", [{"processing": []}, {"avoid_hosts": ["example.com"]}]
+)
+async def test_queue_partial_runner_status(aiohttp_client, db, runner_status):
+    client = await create_client(aiohttp_client, db)
+    client.app["runner_status"] = runner_status
+    resp = await client.get("/cupboard/queue")
+    assert resp.status == 200
+
+    result = await write_queue(db, queue_status=runner_status)
+    assert list(result["processing"]) == []
+    assert result["active_queue_ids"] == set()
+    assert result["avoid_hosts"] == runner_status.get("avoid_hosts", [])
+    assert result["rate_limit_hosts"] == {}
+
+
 async def test_queue(aiohttp_client, db):
     client = await create_client(aiohttp_client, db)
     client.app["runner_status"] = {

@@ -30,7 +30,7 @@ def _naive_utc(ts: str) -> datetime:
 
 
 def get_processing(answer: dict[str, Any]) -> Iterator[dict[str, Any]]:
-    for entry in answer["processing"]:
+    for entry in answer.get("processing", []):
         entry = dict(entry.items())
         if entry.get("estimated_duration"):
             entry["estimated_duration"] = timedelta(seconds=entry["estimated_duration"])
@@ -97,11 +97,13 @@ async def write_queue(
 ):
     if queue_status:
         processing = get_processing(queue_status)
-        active_queue_ids = set([p["queue_id"] for p in queue_status["processing"]])
-        avoid_hosts = queue_status["avoid_hosts"]
+        active_queue_ids = set(
+            [p["queue_id"] for p in queue_status.get("processing", [])]
+        )
+        avoid_hosts = queue_status.get("avoid_hosts", [])
         rate_limit_hosts = {
             host: _naive_utc(ts)
-            for (host, ts) in queue_status["rate_limit_hosts"].items()
+            for (host, ts) in queue_status.get("rate_limit_hosts", {}).items()
         }
     else:
         processing = iter([])
