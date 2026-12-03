@@ -14,11 +14,13 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+import asyncio
 import re
 from datetime import datetime, timedelta, timezone
 
 import aiohttp_jinja2
 import aiozipkin
+import asyncpg
 import pytest
 from aiohttp import ClientSession, web
 from aiohttp.test_utils import make_mocked_request
@@ -29,6 +31,7 @@ from yarl import URL
 from janitor import utcnow
 from janitor.config import read_string as read_config_string
 from janitor.logs import LogRetrievalError, get_log_manager
+from janitor.queue import Queue
 from janitor.site import (
     TEMPLATE_ENV,
     classify_result_code,
@@ -48,6 +51,7 @@ from janitor.site.cupboard import (
 from janitor.site.cupboard.api import create_app as create_api_app
 from janitor.site.cupboard.queue import write_queue
 from janitor.site.pkg import read_log
+from janitor.state import init_types
 
 from .conftest import _insert_codebase, _insert_run
 
@@ -325,6 +329,23 @@ async def test_queue(aiohttp_client, db):
     assert result["active_queue_ids"] == {1}
     assert result["avoid_hosts"] == []
     assert result["rate_limit_hosts"] == {"salsa.debian.org": datetime(2099, 1, 1)}
+
+
+async def test_write_queue_uses_one_connection(postgresql_factory):
+    # A queue page that waits for a second connection while it holds one can
+    # leave every connection of the pool waiting for another.
+    with postgresql_factory() as postgresql:
+        pool = await asyncpg.create_pool(
+            postgresql.url(), min_size=1, max_size=1, init=init_types
+        )
+        try:
+            async with pool.acquire() as conn:
+                await conn.execute("INSERT INTO codebase (name) VALUES ('foo')")
+                await Queue(conn).add(codebase="foo", campaign="bar", command="true")
+            result = await asyncio.wait_for(write_queue(pool, limit=10), timeout=10)
+        finally:
+            await pool.close()
+    assert [item.codebase for (item, run, description) in result["queue"]] == ["foo"]
 
 
 async def test_publish_history(aiohttp_client, aiohttp_server, db):
