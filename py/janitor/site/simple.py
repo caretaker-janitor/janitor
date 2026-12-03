@@ -217,9 +217,10 @@ async def handle_ssh_keys(request):
     credentials = await get_credentials(
         request.app["http_client_session"], request.app["publisher_url"]
     )
-    return web.Response(
-        text="\n".join(credentials["ssh_keys"]), content_type="text/plain"
-    )
+    ssh_keys = credentials["ssh_keys"]
+    if not ssh_keys:
+        raise web.HTTPNotFound(text="The publisher has no SSH keys.")
+    return web.Response(text="\n".join(ssh_keys), content_type="text/plain")
 
 
 async def handle_pgp_keys(request):
