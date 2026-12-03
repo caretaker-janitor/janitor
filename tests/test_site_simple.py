@@ -232,6 +232,49 @@ async def test_webhook_push_with_a_bad_body(
 
 
 @pytest.mark.parametrize(
+    "content_type, data, text",
+    [
+        (
+            "application/x-www-form-urlencoded",
+            b"somefield=0",
+            "Missing payload field",
+        ),
+        ("application/x-www-form-urlencoded", b"", "Missing payload field"),
+        ("application/x-www-form-urlencoded", b"payload=\xff", "Invalid form body"),
+        (
+            "application/x-www-form-urlencoded; charset=no-such-charset",
+            b"payload=%7B%7D",
+            "Invalid form body",
+        ),
+        ("application/json", b"\xff\xfe", "Invalid JSON body"),
+        ("application/json; charset=no-such-charset", b"{}", "Invalid JSON body"),
+    ],
+    ids=[
+        "form-without-payload",
+        "empty-form",
+        "form-not-utf8",
+        "form-unknown-charset",
+        "json-not-utf8",
+        "json-unknown-charset",
+    ],
+)
+async def test_webhook_push_with_an_unreadable_body(
+    aiohttp_client, database_location, content_type, data, text
+):
+    _private_app, app = await create_app(
+        config=create_config(database_location), redis=FakeRedis()
+    )
+    client = await aiohttp_client(app)
+    resp = await client.post(
+        "/webhook",
+        headers={"X-Gitea-Event": "push", "Content-Type": content_type},
+        data=data,
+    )
+    assert resp.status == 400
+    assert (await resp.text()).startswith(text)
+
+
+@pytest.mark.parametrize(
     "scenario", ["new", "known", "no-urls", "lookup-error", "schedule-error"]
 )
 async def test_webhook_push_schedules_via_runner(
