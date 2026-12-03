@@ -439,6 +439,31 @@ async def test_merge_proposal_change_forwards_publisher_error(aiohttp_client, db
     assert seen == [{"url": "https://example.com/merge/1", "status": "closed"}]
 
 
+@pytest.mark.parametrize(
+    "data, text",
+    [
+        ({"url": "https://example.com/merge/1"}, "No status specified"),
+        ({"status": "closed"}, "No url specified"),
+        ({}, "No url specified"),
+    ],
+    ids=["no-status", "no-url", "empty"],
+)
+async def test_merge_proposal_change_requires_url_and_status(
+    aiohttp_client, db, data, text
+):
+    client = await create_client(
+        aiohttp_client,
+        db,
+        publisher_url="http://publisher.invalid/",
+        user=ADMIN_USER,
+        config=ADMIN_CONFIG,
+    )
+
+    resp = await client.post("/merge-proposal", data=data)
+    assert resp.status == 400
+    assert await resp.text() == text
+
+
 async def test_runner_kill_forwards_runner_error(aiohttp_client, db):
     runner_app = web.Application()
 

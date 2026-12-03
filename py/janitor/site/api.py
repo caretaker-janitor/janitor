@@ -361,15 +361,13 @@ async def handle_merge_proposal_list(request):
 async def handle_merge_proposal_change(request):
     check_admin(request)
     post = await request.post()
+    try:
+        data = {"url": post["url"], "status": post["status"]}
+    except KeyError as e:
+        raise web.HTTPBadRequest(text=f"No {e.args[0]} specified") from e
 
     url = URL(request.app["publisher_url"]) / "merge-proposal"
-    return await request_backend(
-        request,
-        "POST",
-        url,
-        "publisher",
-        data={"url": post["url"], "status": post["status"]},
-    )
+    return await request_backend(request, "POST", url, "publisher", data=data)
 
 
 class RefreshProposalStatusSchema(Schema):

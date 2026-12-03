@@ -132,7 +132,10 @@ AND """
             params.append(description_re)
             where.append(f"description ~ ${len(params)}")
         if min_age:
-            params.append(utcnow() - timedelta(days=min_age))
+            try:
+                params.append(utcnow() - timedelta(days=min_age))
+            except OverflowError as e:
+                raise web.HTTPBadRequest(text="min_age is out of range") from e
             where.append(f"finish_time < ${len(params)}")
     query += " AND ".join(where)
 

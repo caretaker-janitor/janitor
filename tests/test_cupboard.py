@@ -808,6 +808,29 @@ async def test_workers_delete_unknown(aiohttp_client, db):
     assert resp.status == 404
 
 
+@pytest.mark.parametrize(
+    "min_age", ["800000", "1000000000", "9223372036854775807", "-1000000000"]
+)
+async def test_mass_reschedule_min_age_out_of_range(aiohttp_client, db, min_age):
+    client = await create_api_client(aiohttp_client, db, user=ADMIN_USER)
+    resp = await client.post(
+        "/mass-reschedule", data={"result_code": "success", "min_age": min_age}
+    )
+    assert resp.status == 400
+    assert await resp.text() == "min_age is out of range"
+
+
+async def test_mass_reschedule_min_age(aiohttp_client, db):
+    client = await create_api_client(
+        aiohttp_client, db, user=ADMIN_USER, runner_url="http://runner.invalid/"
+    )
+    resp = await client.post(
+        "/mass-reschedule", data={"result_code": "success", "min_age": "5"}
+    )
+    assert resp.status == 200
+    assert await resp.json() == []
+
+
 async def test_history_page_query(aiohttp_client, db):
     client = await create_client(aiohttp_client, db)
     async with db.acquire() as conn:
