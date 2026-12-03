@@ -1,7 +1,9 @@
+import asyncio
 from datetime import timedelta
 
 import aiohttp_jinja2
 import aiozipkin
+import asyncpg
 from aiohttp import web
 from aiohttp.test_utils import unused_port
 from bs4 import BeautifulSoup
@@ -11,6 +13,7 @@ from janitor import utcnow
 from janitor.config import read_string as read_config_string
 from janitor.site import TEMPLATE_ENV
 from janitor.site.cupboard import create_app, parse_review_form
+from janitor.state import init_types
 
 from .test_cupboard import _insert_codebase, _insert_run, _user_middleware
 
@@ -145,6 +148,33 @@ async def test_review_post_publishable_only_unchecked(aiohttp_client, db):
     assert await resp.json() == {
         "verdict": ["Must be one of: Approve, Reject, Reschedule, Abstain."]
     }
+
+
+async def test_review_page_with_one_connection(aiohttp_client, postgresql_factory):
+    # The review page fetches the evaluate page from this site, which takes a
+    # connection of its own.
+    with postgresql_factory() as postgresql:
+        pool = await asyncpg.create_pool(
+            postgresql.url(), min_size=1, max_size=1, init=init_types
+        )
+        try:
+            client = await create_publishable_client(aiohttp_client, pool)
+            async with pool.acquire() as conn:
+                await insert_review_run(conn, "somerun")
+            for method, path, data in [
+                ("GET", "/cupboard/review?publishable_only=false", None),
+                ("POST", "/cupboard/review", {"run_id": "somerun"}),
+            ]:
+                resp = await asyncio.wait_for(
+                    client.request(method, path, data=data), timeout=10
+                )
+                assert resp.status == 200
+                soup = BeautifulSoup(await resp.text(), "html.parser")
+                command = soup.select_one("#evaluate #command")
+                assert command is not None
+                assert command.get_text() == "true"
+        finally:
+            pool.terminate()
 
 
 def test_parse_review_form_reschedule():

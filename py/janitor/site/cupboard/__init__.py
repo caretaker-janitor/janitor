@@ -348,13 +348,13 @@ async def handle_review_post(request, required_only, publishable_only, **form):
     check_logged_in(request)
 
     post = await request.post()
-    async with request.app["pool"].acquire() as conn:
-        if "verdict" in form:
-            verdict, review_comment = parse_review_form(form)
-            try:
-                user = request["user"]["email"]
-            except KeyError:
-                user = request["user"]["name"]
+    if "verdict" in form:
+        verdict, review_comment = parse_review_form(form)
+        try:
+            user = request["user"]["email"]
+        except KeyError:
+            user = request["user"]["name"]
+        async with request.app["pool"].acquire() as conn:
             await store_review(
                 conn,
                 request.app["http_client_session"],
@@ -365,21 +365,21 @@ async def handle_review_post(request, required_only, publishable_only, **form):
                 reviewer=user,
                 is_qa_reviewer=is_qa_reviewer(request),
             )
-        text = await generate_review(
-            conn,
-            request,
-            request.app["http_client_session"],
-            request.app["differ_url"],
-            request.app["vcs_managers"],
-            campaigns=post.getall("campaign", None),
-            publishable_only=publishable_only,
-            required_only=required_only,
-        )
-        return web.Response(
-            content_type="text/html",
-            text=text,
-            headers={"Cache-Control": "no-cache"},
-        )
+    text = await generate_review(
+        request.app["pool"],
+        request,
+        request.app["http_client_session"],
+        request.app["differ_url"],
+        request.app["vcs_managers"],
+        campaigns=post.getall("campaign", None),
+        publishable_only=publishable_only,
+        required_only=required_only,
+    )
+    return web.Response(
+        content_type="text/html",
+        text=text,
+        headers={"Cache-Control": "no-cache"},
+    )
 
 
 @routes.get("/cupboard/review", name="cupboard-review")
@@ -388,17 +388,16 @@ async def handle_review(request, publishable_only, required_only):
     from .review import generate_review
 
     campaigns = request.query.getall("campaign", None)
-    async with request.app["pool"].acquire() as conn:
-        text = await generate_review(
-            conn,
-            request,
-            request.app["http_client_session"],
-            request.app["differ_url"],
-            request.app["vcs_managers"],
-            campaigns=campaigns,
-            publishable_only=publishable_only,
-            required_only=required_only,
-        )
+    text = await generate_review(
+        request.app["pool"],
+        request,
+        request.app["http_client_session"],
+        request.app["differ_url"],
+        request.app["vcs_managers"],
+        campaigns=campaigns,
+        publishable_only=publishable_only,
+        required_only=required_only,
+    )
     return web.Response(
         content_type="text/html", text=text, headers={"Cache-Control": "no-cache"}
     )
