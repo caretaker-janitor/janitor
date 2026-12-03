@@ -481,6 +481,53 @@ async def test_run_page_log_links(aiohttp_client, aiohttp_server, db, tmp_path):
     ] == [("worker.log", True), ("codemod.log", False)]
 
 
+@pytest.mark.parametrize(
+    "roles, has_link",
+    [([], False), (["upstream"], False), (["main"], True)],
+    ids=["no-branches", "no-main-branch", "main-branch"],
+)
+async def test_run_page_diff_link(aiohttp_client, aiohttp_server, db, roles, has_link):
+    async with db.acquire() as conn:
+        await _insert_codebase(conn, "foo")
+        now = utcnow()
+        await _insert_run(
+            conn,
+            run_id="somerun",
+            codebase="foo",
+            start_time=now - timedelta(minutes=30),
+            finish_time=now,
+        )
+        await conn.execute(
+            "UPDATE run SET result_code = 'nothing-new-to-do', resume_from = id"
+        )
+        for role in roles:
+            await conn.execute(
+                "INSERT INTO new_result_branch (run_id, role, remote_name, "
+                "base_revision, revision) VALUES ('somerun', $1, $1, 'a', 'b')",
+                role,
+            )
+
+    runner_app = web.Application()
+
+    async def _handle_unchanged(request):
+        return web.json_response({"reason": "no unchanged run"}, status=404)
+
+    async def _handle_reviews(request):
+        return web.json_response({"reviews": []})
+
+    runner_app.router.add_get("/runs/unchanged", _handle_unchanged)
+    runner_app.router.add_get("/runs/{run_id}/reviews", _handle_reviews)
+    runner_server = await aiohttp_server(runner_app)
+    client = await create_client(
+        aiohttp_client, db, runner_url=str(runner_server.make_url("/"))
+    )
+
+    resp = await client.get("/cupboard/c/foo/somerun/")
+    assert resp.status == 200
+    soup = BeautifulSoup(await resp.text(), "html.parser")
+    assert bool(soup.find("a", href="/api/run/somerun/diff")) == has_link
+
+
 async def test_codebase(aiohttp_client, db):
     client = await create_client(aiohttp_client, db)
     async with db.acquire() as conn:

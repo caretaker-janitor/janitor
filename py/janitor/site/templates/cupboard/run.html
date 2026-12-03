@@ -61,7 +61,7 @@
             {% else %}
                 {% set debdiff = "" %}
             {% endif %}
-            {% if revision and campaign_name not in ('unchanged', 'control') %}
+            {% if 'main' in run.result_branches|map(attribute=0)|list and campaign_name not in ('unchanged', 'control') %}
                 <li>
                     Diff: <a href="/api/run/{{ run_id }}/diff">raw diff</a>,
                     {% if debdiff %}
