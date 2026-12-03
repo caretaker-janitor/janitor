@@ -643,6 +643,8 @@ async def create_app(
         name="campaign-done",
     )
 
+    db = setup_postgres(app, config.database_location)
+
     from .cupboard import register_cupboard_endpoints
 
     register_cupboard_endpoints(
@@ -651,6 +653,7 @@ async def create_app(
         publisher_url=publisher_url,
         runner_url=runner_url,
         trace_configs=trace_configs,
+        db=db,
     )
     app.router.add_get(
         "/{campaign:"
@@ -757,8 +760,6 @@ async def create_app(
         )
         app.router.add_get("/ssh_keys", handle_ssh_keys, name="ssh-keys")
 
-    setup_postgres(app)
-
     app["config"] = config
 
     setup_artifact_manager(app)
@@ -780,6 +781,7 @@ async def create_app(
                 app["external_url"].join(URL("api")) if app["external_url"] else None
             ),
             trace_configs=trace_configs,
+            db=db,
         ),
     )
     import aiohttp_apispec

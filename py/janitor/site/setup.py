@@ -48,15 +48,18 @@ def setup_gpg(app):
     app.on_startup.append(start_gpg_context)
 
 
-def setup_postgres(app):
+def setup_postgres(app, database_location):
     from ..state import create_pool
 
+    database = create_pool(database_location)
+    app.database = database
+    app["pool"] = database
+
     async def connect_postgres(app):
-        database = await create_pool(app["config"].database_location)
-        app.database = database
-        app["pool"] = database
+        await database
 
     app.on_startup.append(connect_postgres)
+    return database
 
 
 def setup_logfile_manager(app):

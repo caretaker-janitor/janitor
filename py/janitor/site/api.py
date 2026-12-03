@@ -1027,7 +1027,7 @@ def create_app(
     app["differ_url"] = differ_url
 
     if db is None:
-        setup_postgres(app)
+        setup_postgres(app, config.database_location)
     else:
         app["pool"] = db
 

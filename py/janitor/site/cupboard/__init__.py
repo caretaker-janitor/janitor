@@ -844,7 +844,7 @@ def create_app(
     trailing_slash_redirect = normalize_path_middleware(append_slash=True)
     app = web.Application(middlewares=[trailing_slash_redirect])
     if db is None:
-        setup_postgres(app)
+        setup_postgres(app, config.database_location)
     else:
         app["pool"] = db
 

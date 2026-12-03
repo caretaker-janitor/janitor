@@ -77,6 +77,22 @@ async def test_create_app():
     await create_app(config=create_config(), redis=FakeRedis())
 
 
+async def test_one_database_pool(aiohttp_client, database_location):
+    _private_app, app = await create_app(
+        config=create_config(database_location), redis=FakeRedis()
+    )
+    await aiohttp_client(app)
+    conn = await asyncpg.connect(database_location)
+    try:
+        count = await conn.fetchval(
+            "SELECT count(*) FROM pg_stat_activity "
+            "WHERE datname = current_database() AND pid <> pg_backend_pid()"
+        )
+    finally:
+        await conn.close()
+    assert count == app["pool"].get_size()
+
+
 async def test_codebase_query_redirect(aiohttp_client, database_location):
     _private_app, app = await create_app(
         config=create_config(database_location), redis=FakeRedis()

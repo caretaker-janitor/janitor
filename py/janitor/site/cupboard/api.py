@@ -460,7 +460,7 @@ def create_app(*, config, publisher_url, runner_url, trace_configs=None, db=None
     app["publisher_url"] = publisher_url
     app["runner_url"] = runner_url
     if db is None:
-        setup_postgres(app)
+        setup_postgres(app, config.database_location)
     else:
         app["pool"] = db
     setup_aiojobs(app)
