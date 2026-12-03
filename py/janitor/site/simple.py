@@ -575,10 +575,15 @@ async def create_app(
 
     async def start_pubsub_forwarder(app):
         def forward(name, msg):
-            data = json.loads(msg["data"])
+            try:
+                data = json.loads(msg["data"])
+                if name == "queue":
+                    for entry in data.get("processing", []):
+                        hide_private_worker_links(entry)
+            except Exception as e:
+                logging.warning("Ignoring a bad message on Redis %s: %s", name, e)
+                return
             if name == "queue":
-                for entry in data.get("processing", []):
-                    hide_private_worker_links(entry)
                 app["runner_status"] = data
             app["topic_notifications"].publish([name, data])
 

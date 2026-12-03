@@ -120,6 +120,35 @@ async def test_ws_notifications_forwards_redis_channels(
     assert app["runner_status"] == hidden
 
 
+@pytest.mark.parametrize(
+    "channel,bad", [("queue", "not json"), ("queue", "[1]"), ("result", "not json")]
+)
+async def test_ws_notifications_skips_bad_redis_message(
+    aiohttp_client, database_location, channel, bad
+):
+    redis = FakeRedis()
+    _private_app, app = await create_app(
+        config=create_config(database_location), redis=redis
+    )
+    client = await aiohttp_client(app)
+    async with client.ws_connect(
+        "/ws/notifications", timeout=aiohttp.ClientWSTimeout(ws_close=0.1)
+    ) as ws:
+        for _ in range(100):
+            if app["topic_notifications"].subscriptions:
+                break
+            await asyncio.sleep(0.01)
+        for _ in range(100):
+            if await redis.publish(channel, bad):
+                break
+            await asyncio.sleep(0.01)
+        status = {"processing": []}
+        await redis.publish(channel, json.dumps(status))
+        assert await ws.receive_json(timeout=5) == [channel, status]
+    if channel == "queue":
+        assert app["runner_status"] == status
+
+
 async def test_codebase_query_redirect_missing_param_returns_400(
     aiohttp_client, database_location
 ):
