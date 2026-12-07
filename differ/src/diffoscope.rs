@@ -313,6 +313,10 @@ pub fn format_diffoscope(
                     .import("diffoscope.presenters.html")?
                     .getattr("HTMLPresenter")?
                     .call0()?;
+                // diffoscope writes css_url into the page as given.
+                let css_url = css_url
+                    .map(|url| py.import("html")?.call_method1("escape", (url,)))
+                    .transpose()?;
                 let sys = py.import("sys")?;
                 let old_stdout = sys.getattr("stdout")?;
                 let buf = py.import("io")?.getattr("StringIO")?.call0()?;
@@ -492,6 +496,21 @@ mod tests {
     fn format_html_starts_with_doctype() {
         let html = format_diffoscope(&sample_diff(), "text/html", "title", None).unwrap();
         assert!(html.starts_with("<!DOCTYPE html>"));
+    }
+
+    #[test]
+    fn format_html_escapes_css_url() {
+        let html = format_diffoscope(
+            &sample_diff(),
+            "text/html",
+            "title",
+            Some("x.css?a=1&b=\"><script>alert(1)</script>"),
+        )
+        .unwrap();
+        assert!(!html.contains("<script>alert(1)</script>"));
+        assert!(html.contains(
+            r#"<link href="x.css?a=1&amp;b=&quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt;" type="text/css""#
+        ));
     }
 
     #[test]
