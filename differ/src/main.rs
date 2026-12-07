@@ -155,6 +155,11 @@ struct Args {
     #[clap(long, default_value_t = 4)]
     precache_concurrency: usize,
 
+    /// Cap on concurrent debdiff and diffoscope jobs for requests that
+    /// miss the cache.
+    #[clap(long, default_value_t = 4)]
+    generate_concurrency: usize,
+
     #[clap(flatten)]
     logging: janitor::logging::LoggingArgs,
 }
@@ -172,6 +177,8 @@ struct AppState {
     /// Caps concurrent precache work so `/precache-all` cannot fan out
     /// thousands of parallel artifact fetches.
     precache_slots: Arc<Semaphore>,
+    /// Caps concurrent generation for requests that miss the cache.
+    generate_slots: Arc<Semaphore>,
     /// Deduplicates in-flight generation of the same debdiff or
     /// diffoscope cache entry.
     debdiff_inflight: Arc<InFlight>,
@@ -636,6 +643,7 @@ async fn handle_diffoscope_inner(
 /// the cache.
 async fn load_or_generate<T, L, G>(
     inflight: &InFlight,
+    slots: &Semaphore,
     kind: &'static str,
     key: (RunId, RunId),
     load: impl Fn() -> L,
@@ -665,13 +673,21 @@ where
                 InFlightHandle::Wait(_) => {
                     // Extremely unlikely race; just generate without a
                     // guard rather than looping.
+                    let _permit = slots.acquire().await.expect("generate semaphore closed");
                     return generate().await;
                 }
             }
         }
     };
 
+    let permit = slots.acquire().await.expect("generate semaphore closed");
+    // Precaching may have written the entry while this waited for a slot.
+    if let Some(v) = load().await {
+        record_cache_hit(kind);
+        return Ok(v);
+    }
     let v = generate().await;
+    drop(permit);
     drop(guard);
     v
 }
@@ -684,6 +700,7 @@ async fn load_or_generate_diffoscope(
 ) -> Result<DiffoscopeOutput> {
     load_or_generate(
         &state.diffoscope_inflight,
+        &state.generate_slots,
         "diffoscope",
         (old_run.id.clone(), new_run.id.clone()),
         || async move {
@@ -911,6 +928,7 @@ async fn load_or_generate_debdiff(
 ) -> Result<Vec<u8>> {
     load_or_generate(
         &state.debdiff_inflight,
+        &state.generate_slots,
         "debdiff",
         (old_run.id.clone(), new_run.id.clone()),
         || async move {
@@ -1400,6 +1418,7 @@ async fn run() -> std::result::Result<(), StartupError> {
         debdiff_cache_dir: args.cache_path.as_ref().map(|p| p.join("debdiff")),
         background_tasks: background_tasks.clone(),
         precache_slots: Arc::new(Semaphore::new(args.precache_concurrency.max(1))),
+        generate_slots: Arc::new(Semaphore::new(args.generate_concurrency.max(1))),
         debdiff_inflight: Arc::new(InFlight::default()),
         diffoscope_inflight: Arc::new(InFlight::default()),
     });
@@ -1786,6 +1805,72 @@ mod tests {
         assert!(matches!(inflight.acquire(key), InFlightHandle::Generate(_)));
     }
 
+    #[tokio::test]
+    async fn load_or_generate_caps_concurrent_generation() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let inflight = InFlight::default();
+        let slots = Semaphore::new(1);
+        let running = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let generate = || async {
+            let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(now, Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            running.fetch_sub(1, Ordering::SeqCst);
+            Ok(())
+        };
+        let (a, b) = tokio::join!(
+            load_or_generate(
+                &inflight,
+                &slots,
+                "debdiff",
+                (run_id("a"), run_id("b")),
+                || async { None },
+                generate,
+            ),
+            load_or_generate(
+                &inflight,
+                &slots,
+                "debdiff",
+                (run_id("c"), run_id("d")),
+                || async { None },
+                generate,
+            ),
+        );
+        a.unwrap();
+        b.unwrap();
+        assert_eq!(peak.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn load_or_generate_reads_the_cache_again_after_waiting() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let loads = AtomicUsize::new(0);
+        let generated = AtomicUsize::new(0);
+        load_or_generate(
+            &InFlight::default(),
+            &Semaphore::new(1),
+            "debdiff",
+            (run_id("a"), run_id("b")),
+            || async { (loads.fetch_add(1, Ordering::SeqCst) > 0).then_some(()) },
+            || async {
+                generated.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            (
+                loads.load(Ordering::SeqCst),
+                generated.load(Ordering::SeqCst)
+            ),
+            (2, 0)
+        );
+    }
+
     /// Tests for finding the runs to diff, against a real database.
     mod against_unchanged {
         use super::*;
@@ -1915,6 +2000,7 @@ mod tests {
                 debdiff_cache_dir: None,
                 background_tasks: TaskTracker::new(),
                 precache_slots: Arc::new(Semaphore::new(2)),
+                generate_slots: Arc::new(Semaphore::new(2)),
                 debdiff_inflight: Arc::new(InFlight::default()),
                 diffoscope_inflight: Arc::new(InFlight::default()),
             });
@@ -2060,6 +2146,7 @@ mod tests {
                 debdiff_cache_dir: Some(cache_root.join("debdiff")),
                 background_tasks: TaskTracker::new(),
                 precache_slots: Arc::new(Semaphore::new(2)),
+                generate_slots: Arc::new(Semaphore::new(2)),
                 debdiff_inflight: Arc::new(InFlight::default()),
                 diffoscope_inflight: Arc::new(InFlight::default()),
             })
@@ -2266,6 +2353,7 @@ mod tests {
                 debdiff_cache_dir: Some(cache.path().join("debdiff")),
                 background_tasks: TaskTracker::new(),
                 precache_slots: Arc::new(Semaphore::new(2)),
+                generate_slots: Arc::new(Semaphore::new(2)),
                 debdiff_inflight: Arc::new(InFlight::default()),
                 diffoscope_inflight: Arc::new(InFlight::default()),
             });
