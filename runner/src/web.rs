@@ -2730,8 +2730,8 @@ async fn admin_delete_worker(
     get,
     path = "/admin/security/stats",
     responses(
-        // TODO: errors are reported with a 200 status and an `error` field.
         (status = 200, description = "Security statistics", body = crate::auth::SecurityStats),
+        (status = 500, description = "Database error", body = ErrorResponse),
     )
 )]
 async fn admin_security_stats(State(state): State<Arc<AppState>>) -> Response {
@@ -2739,7 +2739,10 @@ async fn admin_security_stats(State(state): State<Arc<AppState>>) -> Response {
         Ok(stats) => Json(stats).into_response(),
         Err(e) => {
             log::error!("Failed to get security stats: {}", e);
-            Json(ErrorResponse::new("Failed to get security stats")).into_response()
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to get security stats",
+            )
         }
     }
 }
@@ -3265,8 +3268,8 @@ async fn check_resume_info(
     path = "/resume/chain/{run_id}",
     params(("run_id" = RunId, Path, description = "Run id")),
     responses(
-        // TODO: errors are reported with a 200 status and an `error` field.
         (status = 200, description = "Runs that the run resumes from", body = ResumeChainResponse),
+        (status = 500, description = "Database error", body = ErrorResponse),
     )
 )]
 async fn get_resume_chain(
@@ -3281,7 +3284,10 @@ async fn get_resume_chain(
         .into_response(),
         Err(e) => {
             log::error!("Failed to get resume chain for {}: {}", run_id, e);
-            Json(ErrorResponse::new("Failed to get resume chain")).into_response()
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to get resume chain",
+            )
         }
     }
 }
@@ -3292,8 +3298,8 @@ async fn get_resume_chain(
     path = "/resume/descendants/{run_id}",
     params(("run_id" = RunId, Path, description = "Run id")),
     responses(
-        // TODO: errors are reported with a 200 status and an `error` field.
         (status = 200, description = "Runs that resume from the run", body = ResumeDescendantsResponse),
+        (status = 500, description = "Database error", body = ErrorResponse),
     )
 )]
 async fn get_resume_descendants(
@@ -3308,7 +3314,10 @@ async fn get_resume_descendants(
         .into_response(),
         Err(e) => {
             log::error!("Failed to get resume descendants for {}: {}", run_id, e);
-            Json(ErrorResponse::new("Failed to get resume descendants")).into_response()
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to get resume descendants",
+            )
         }
     }
 }
@@ -3318,8 +3327,8 @@ async fn get_resume_descendants(
     get,
     path = "/resume/validate",
     responses(
-        // TODO: errors are reported with a 200 status and an `error` field.
         (status = 200, description = "Result of the consistency check", body = ResumeValidationResponse),
+        (status = 500, description = "Database error", body = ErrorResponse),
     )
 )]
 async fn validate_resume_consistency(State(state): State<Arc<AppState>>) -> Response {
@@ -3338,7 +3347,10 @@ async fn validate_resume_consistency(State(state): State<Arc<AppState>>) -> Resp
         .into_response(),
         Err(e) => {
             log::error!("Failed to validate resume consistency: {}", e);
-            Json(ErrorResponse::new("Failed to validate resume consistency")).into_response()
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to validate resume consistency",
+            )
         }
     }
 }
@@ -6498,6 +6510,37 @@ distribution {
             panic!("expected histogram, got {:?}", snapshot[duration_key]);
         };
         assert_eq!(durations.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_database_errors_are_500() {
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt;
+        let state = crate::test_utils::create_offline_test_app_state();
+        // A closed pool fails at once, like an unreachable database after its timeout.
+        state.database.pool().close().await;
+        let app = super::app(state);
+        for (uri, message) in [
+            ("/admin/security/stats", "Failed to get security stats"),
+            ("/resume/chain/some-run", "Failed to get resume chain"),
+            (
+                "/resume/descendants/some-run",
+                "Failed to get resume descendants",
+            ),
+            ("/resume/validate", "Failed to validate resume consistency"),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(Request::get(uri).body(axum::body::Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR, "{uri}");
+            let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body: super::ErrorResponse = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body.error, message);
+        }
     }
 
     #[tokio::test]
