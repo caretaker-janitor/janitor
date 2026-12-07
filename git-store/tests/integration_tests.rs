@@ -1134,6 +1134,34 @@ db_test! {
     }
 }
 
+db_test! {
+    async fn test_admin_log_unknown_revision_404(test_db: TestDatabase) {
+        seed_codebase(test_db.pool(), "codebase").await;
+
+        let tmp = TempDir::new().unwrap();
+        let repo = git2::Repository::init_bare(tmp.path().join("codebase")).unwrap();
+        let sig = git2::Signature::now("Alice", "alice@example.com").unwrap();
+        let tree_id = repo.index().unwrap().write_tree().unwrap();
+        let tree = repo.find_tree(tree_id).unwrap();
+        let c1 = repo
+            .commit(Some("refs/heads/main"), &sig, &sig, "first", &tree, &[])
+            .unwrap();
+        let unknown = "deadbeef".repeat(5);
+
+        let state = build_state(&tmp, &test_db, AppRole::Admin).await;
+        let app = web::create_admin_app(state, 0);
+
+        for path in [
+            format!("/codebase/log?new={}", unknown),
+            format!("/codebase/log?old={}&new={}", c1, unknown),
+            format!("/codebase/log?old={}&new={}", unknown, c1),
+        ] {
+            let resp = get(&app, &path).await;
+            assert_eq!(resp.status(), 404, "{}", path);
+        }
+    }
+}
+
 /// Commit a tree containing `files` on top of `parents` in `repo`.
 fn commit_files(
     repo: &git2::Repository,
