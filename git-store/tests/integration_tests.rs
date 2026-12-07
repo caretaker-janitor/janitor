@@ -1304,6 +1304,26 @@ db_test! {
             .map(String::from)
             .collect();
         assert_eq!(fetch_specs, vec!["+refs/heads/*:refs/remotes/upstream/*"]);
+
+        // Setting it again leaves one fetch refspec, also when there were two.
+        repo.remote_add_fetch("upstream", "+refs/heads/*:refs/remotes/upstream/*")
+            .unwrap();
+        let resp = call(
+            &app,
+            Request::post("/codebase/remotes/upstream")
+                .header("Content-Type", "application/x-www-form-urlencoded")
+                .body(Body::from("url=https%3A%2F%2Fexample.com%2Fnew.git"))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(resp.status(), 200);
+        let repo = git2::Repository::open_bare(&repo_path).unwrap();
+        let remote = repo.find_remote("upstream").unwrap();
+        assert_eq!(remote.url(), Some("https://example.com/new.git"));
+        assert_eq!(
+            remote.fetch_refspecs().unwrap().iter().collect::<Vec<_>>(),
+            vec![Some("+refs/heads/*:refs/remotes/upstream/*")]
+        );
     }
 }
 

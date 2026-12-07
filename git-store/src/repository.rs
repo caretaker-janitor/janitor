@@ -78,12 +78,17 @@ impl RepositoryManager {
     pub fn set_remote(&self, codebase: &CodebaseName, name: &str, url: &str) -> Result<()> {
         let repo = self.open_or_create(codebase)?;
 
-        if repo.find_remote(name).is_ok() {
-            repo.remote_delete(name)?;
+        // Changed in place, as remote_delete fails on a repeated fetch refspec.
+        repo.remote_set_url(name, url)?;
+        let mut config = repo.config()?.open_level(git2::ConfigLevel::Local)?;
+        if let Err(e) = config.remove_multivar(&format!("remote.{}.fetch", name), ".*") {
+            if e.code() != git2::ErrorCode::NotFound {
+                return Err(e.into());
+            }
         }
 
         let fetch_refspec = format!("+refs/heads/*:refs/remotes/{}/*", name);
-        repo.remote_with_fetch(name, url, &fetch_refspec)?;
+        repo.remote_add_fetch(name, &fetch_refspec)?;
         info!("Set remote '{}' to '{}' for {}", name, url, codebase);
 
         Ok(())
