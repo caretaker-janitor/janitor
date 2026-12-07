@@ -2311,8 +2311,8 @@ async fn admin_delete_worker(
     get,
     path = "/admin/security/stats",
     responses(
-        // TODO: errors are reported with a 200 status and an `error` field.
         (status = 200, description = "Security statistics", body = crate::auth::SecurityStats),
+        (status = 500, description = "Database error", body = ErrorResponse),
     )
 )]
 async fn admin_security_stats(State(state): State<Arc<AppState>>) -> Response {
@@ -2320,7 +2320,10 @@ async fn admin_security_stats(State(state): State<Arc<AppState>>) -> Response {
         Ok(stats) => Json(stats).into_response(),
         Err(e) => {
             log::error!("Failed to get security stats: {}", e);
-            Json(ErrorResponse::new("Failed to get security stats")).into_response()
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to get security stats",
+            )
         }
     }
 }
@@ -2805,8 +2808,8 @@ async fn admin_reprocess_logs(
     path = "/resume/check",
     request_body = ResumeInfoRequest,
     responses(
-        // TODO: errors are reported with a 200 status and an `error` field.
         (status = 200, description = "Whether there is a run to resume from", body = ResumeCheckResponse),
+        (status = 500, description = "Database error", body = ErrorResponse),
     )
 )]
 async fn check_resume_info(
@@ -2832,7 +2835,10 @@ async fn check_resume_info(
         .into_response(),
         Err(e) => {
             log::error!("Failed to check resume info: {}", e);
-            Json(ErrorResponse::new("Failed to check resume information")).into_response()
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to check resume information",
+            )
         }
     }
 }
@@ -2843,8 +2849,8 @@ async fn check_resume_info(
     path = "/resume/chain/{run_id}",
     params(("run_id" = RunId, Path, description = "Run id")),
     responses(
-        // TODO: errors are reported with a 200 status and an `error` field.
         (status = 200, description = "Runs that the run resumes from", body = ResumeChainResponse),
+        (status = 500, description = "Database error", body = ErrorResponse),
     )
 )]
 async fn get_resume_chain(
@@ -2859,7 +2865,10 @@ async fn get_resume_chain(
         .into_response(),
         Err(e) => {
             log::error!("Failed to get resume chain for {}: {}", run_id, e);
-            Json(ErrorResponse::new("Failed to get resume chain")).into_response()
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to get resume chain",
+            )
         }
     }
 }
@@ -2870,8 +2879,8 @@ async fn get_resume_chain(
     path = "/resume/descendants/{run_id}",
     params(("run_id" = RunId, Path, description = "Run id")),
     responses(
-        // TODO: errors are reported with a 200 status and an `error` field.
         (status = 200, description = "Runs that resume from the run", body = ResumeDescendantsResponse),
+        (status = 500, description = "Database error", body = ErrorResponse),
     )
 )]
 async fn get_resume_descendants(
@@ -2886,7 +2895,10 @@ async fn get_resume_descendants(
         .into_response(),
         Err(e) => {
             log::error!("Failed to get resume descendants for {}: {}", run_id, e);
-            Json(ErrorResponse::new("Failed to get resume descendants")).into_response()
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to get resume descendants",
+            )
         }
     }
 }
@@ -2896,8 +2908,8 @@ async fn get_resume_descendants(
     get,
     path = "/resume/validate",
     responses(
-        // TODO: errors are reported with a 200 status and an `error` field.
         (status = 200, description = "Result of the consistency check", body = ResumeValidationResponse),
+        (status = 500, description = "Database error", body = ErrorResponse),
     )
 )]
 async fn validate_resume_consistency(State(state): State<Arc<AppState>>) -> Response {
@@ -2916,7 +2928,10 @@ async fn validate_resume_consistency(State(state): State<Arc<AppState>>) -> Resp
         .into_response(),
         Err(e) => {
             log::error!("Failed to validate resume consistency: {}", e);
-            Json(ErrorResponse::new("Failed to validate resume consistency")).into_response()
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Failed to validate resume consistency",
+            )
         }
     }
 }
@@ -6050,6 +6065,78 @@ distribution {
             panic!("expected histogram, got {:?}", snapshot[duration_key]);
         };
         assert_eq!(durations.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_database_errors_are_500() {
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt;
+        let state = crate::test_utils::create_offline_test_app_state();
+        // A closed pool fails at once, like an unreachable database after its timeout.
+        state.database.pool().close().await;
+        let app = super::app(state);
+        let mut got = Vec::new();
+        for (method, uri, body) in [
+            ("GET", "/admin/security/stats", ""),
+            (
+                "POST",
+                "/resume/check",
+                r#"{"campaign": "lintian-fixes", "resume_revision": "rev"}"#,
+            ),
+            ("GET", "/resume/chain/some-run", ""),
+            ("GET", "/resume/descendants/some-run", ""),
+            ("GET", "/resume/validate", ""),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = resp.status();
+            let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            got.push((uri, status, body["error"].as_str().unwrap().to_string()));
+        }
+        let error = StatusCode::INTERNAL_SERVER_ERROR;
+        assert_eq!(
+            got,
+            vec![
+                (
+                    "/admin/security/stats",
+                    error,
+                    "Failed to get security stats".to_string()
+                ),
+                (
+                    "/resume/check",
+                    error,
+                    "Failed to check resume information".to_string()
+                ),
+                (
+                    "/resume/chain/some-run",
+                    error,
+                    "Failed to get resume chain".to_string()
+                ),
+                (
+                    "/resume/descendants/some-run",
+                    error,
+                    "Failed to get resume descendants".to_string()
+                ),
+                (
+                    "/resume/validate",
+                    error,
+                    "Failed to validate resume consistency".to_string()
+                ),
+            ]
+        );
     }
 
     #[tokio::test]

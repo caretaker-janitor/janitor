@@ -3311,9 +3311,9 @@ async fn resume_validate_returns_consistent_on_empty_db() {
 }
 
 /// `GET /resume/chain/{run_id}` on an unknown run should return a
-/// well-formed JSON object with `run_id` echoed back and either an
-/// empty chain or an error field. This is a Rust-only endpoint so
-/// there's no Python behavior to match -- pin the shape.
+/// well-formed JSON object with `run_id` echoed back and an empty
+/// chain. This is a Rust-only endpoint so there's no Python behavior
+/// to match -- pin the shape.
 #[tokio::test]
 async fn resume_chain_returns_shape_for_unknown_run() {
     let Some((app, _state)) = setup().await else {
@@ -3328,12 +3328,8 @@ async fn resume_chain_returns_shape_for_unknown_run() {
     let response = app.oneshot(req).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let body = get_body(response).await;
-    assert!(body.is_object());
-    // Either the run_id echoes back with an (empty) chain, or the
-    // handler reports an error field. Both are valid outputs.
-    let has_run_id = body["run_id"].as_str() == Some("unknown-run");
-    let has_error = body["error"].is_string();
-    assert!(has_run_id || has_error, "unexpected body shape: {body}");
+    assert_eq!(body["run_id"], "unknown-run");
+    assert_eq!(body["resume_chain"], json!([]));
 }
 
 /// `POST /admin/runs/cleanup?result_code=X&dry_run=1` on an empty DB
