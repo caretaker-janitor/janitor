@@ -50,6 +50,23 @@ impl From<reqwest::Error> for Error {
     }
 }
 
+/// How long to wait for a connection to a worker's backchannel.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long to wait for a whole request to a worker's backchannel, so
+/// that a worker which accepts the connection but never answers cannot
+/// block the caller (the watchdog checks runs one at a time).
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// HTTP client for requests to a worker's backchannel.
+fn http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(REQUEST_TIMEOUT)
+        .build()
+        .expect("failed to build the backchannel HTTP client")
+}
+
 /// Health status information from a worker.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HealthStatus {
@@ -134,7 +151,7 @@ impl JenkinsBackchannel {
 #[async_trait]
 impl Backchannel for JenkinsBackchannel {
     async fn kill(&self) -> Result<(), Error> {
-        let session = reqwest::Client::new();
+        let session = http_client();
         let url = self
             .my_url
             .join("stop")
@@ -176,7 +193,9 @@ impl Backchannel for JenkinsBackchannel {
             .my_url
             .join("logText/progressiveText")
             .map_err(|e| Error::FatalFailure(format!("Invalid Jenkins URL join: {}", e)))?;
-        let resp = reqwest::get(url)
+        let resp = http_client()
+            .get(url)
+            .send()
             .await
             .map_err(Error::IntermediaryFailure)?;
         Ok(resp
@@ -187,7 +206,7 @@ impl Backchannel for JenkinsBackchannel {
     }
 
     async fn ping(&self, expected_log_id: &RunId) -> Result<(), Error> {
-        let session = reqwest::Client::new();
+        let session = http_client();
         let job = match self.get_job(session).await {
             Ok(job) => job,
             Err(e) if e.status() == Some(reqwest::StatusCode::NOT_FOUND) => {
@@ -207,7 +226,7 @@ impl Backchannel for JenkinsBackchannel {
     }
 
     async fn get_health_status(&self, _expected_log_id: &RunId) -> Result<HealthStatus, Error> {
-        let session = reqwest::Client::new();
+        let session = http_client();
         let job = match self.get_job(session).await {
             Ok(job) => job,
             Err(e) if e.status() == Some(reqwest::StatusCode::NOT_FOUND) => {
@@ -298,7 +317,7 @@ impl PollingBackchannel {
 #[async_trait]
 impl Backchannel for PollingBackchannel {
     async fn kill(&self) -> Result<(), Error> {
-        let session = reqwest::Client::new();
+        let session = http_client();
         let url = self
             .my_url
             .join("kill")
@@ -315,7 +334,7 @@ impl Backchannel for PollingBackchannel {
     }
 
     async fn terminate(&self, log_id: &RunId) -> Result<(), Error> {
-        let session = reqwest::Client::new();
+        let session = http_client();
         let url = self
             .my_url
             .join("terminate")
@@ -341,7 +360,7 @@ impl Backchannel for PollingBackchannel {
     }
 
     async fn list_log_files(&self) -> Result<Vec<String>, Error> {
-        let session = reqwest::Client::new();
+        let session = http_client();
         let url = self
             .my_url
             .join("logs")
@@ -365,7 +384,7 @@ impl Backchannel for PollingBackchannel {
     }
 
     async fn get_log_file(&self, name: &str) -> Result<Vec<u8>, Error> {
-        let session = reqwest::Client::new();
+        let session = http_client();
         // `Url::join` replaces the last path segment when the base
         // has no trailing slash, so chained joins like
         // `my_url.join("logs")?.join("worker.log")` resolve to
@@ -394,7 +413,7 @@ impl Backchannel for PollingBackchannel {
     }
 
     async fn ping(&self, expected_log_id: &RunId) -> Result<(), Error> {
-        let session = reqwest::Client::new();
+        let session = http_client();
 
         let log_id = match self.get_log_id(session).await {
             Ok(log_id) => log_id,
@@ -419,7 +438,7 @@ impl Backchannel for PollingBackchannel {
     }
 
     async fn get_health_status(&self, expected_log_id: &RunId) -> Result<HealthStatus, Error> {
-        let session = reqwest::Client::new();
+        let session = http_client();
 
         // Try to get detailed status first
         if let Ok(status_info) = self.get_status_info(session.clone()).await {
@@ -558,5 +577,35 @@ mod tests {
             "ping took {}s, expected timeout under 90s",
             elapsed.as_secs()
         );
+    }
+
+    /// A worker that accepts the connection but never answers must not
+    /// block the caller. The clock is paused, so the client's timeouts
+    /// fire at once instead of after a minute.
+    #[tokio::test(start_paused = true)]
+    async fn polling_backchannel_silent_worker_times_out() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        tokio::spawn(async move {
+            // Keep every connection open, without ever answering.
+            let mut connections = Vec::new();
+            loop {
+                connections.push(listener.accept().await.unwrap());
+            }
+        });
+        let backchannel = PollingBackchannel::new(base_url);
+        let log_id = janitor_types::RunId::new("run-1").unwrap();
+        let limit = std::time::Duration::from_secs(600);
+
+        let health = tokio::time::timeout(limit, backchannel.get_health_status(&log_id))
+            .await
+            .expect("get_health_status hung on a silent worker")
+            .unwrap();
+        assert_eq!(health.status, "unreachable");
+
+        let result = tokio::time::timeout(limit, backchannel.terminate(&log_id))
+            .await
+            .expect("terminate hung on a silent worker");
+        assert!(result.is_err());
     }
 }
