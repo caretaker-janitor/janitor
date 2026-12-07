@@ -2011,8 +2011,7 @@ async fn get_active_run(State(state): State<Arc<AppState>>, Path(id): Path<RunId
 /// Returns:
 ///   * 503 `{reason: "queue empty"}` when there's nothing to assign
 ///   * 429 `{reason}` + `Retry-After` header when forge-rate-limited
-///   * 201 `<assignment dict>` + `Location: /active-runs/{run_id}`
-///     header on success
+///   * 200 `<assignment dict>` on success
 ///
 /// Currently uses the simplified `next_queue_item_with_rate_limiting`
 /// helper, so the success body is the build_config / queue_item /
@@ -2021,7 +2020,7 @@ async fn get_active_run(State(state): State<Arc<AppState>>, Path(id): Path<RunId
     get,
     path = "/active-runs/+peek",
     responses(
-        (status = 201, description = "Next queue item", body = PeekResponse),
+        (status = 200, description = "Next queue item", body = PeekResponse),
         (status = 503, description = "Queue is empty", body = ReasonResponse),
         (status = 500, description = "Database error", body = ErrorResponse),
     )
@@ -2043,7 +2042,7 @@ async fn peek_active_run(State(state): State<Arc<AppState>>) -> Response {
             };
 
             (
-                StatusCode::CREATED,
+                StatusCode::OK,
                 Json(PeekResponse {
                     queue_item: assignment.queue_item.to_response(),
                     vcs_info: assignment.vcs_info,

@@ -247,6 +247,23 @@ async def test_codebase_names_runner_error(aiohttp_client, db):
     )
 
 
+async def test_run_peek(aiohttp_client, db):
+    peek = {"queue_item": {"codebase": "foo"}, "vcs_info": {}, "build_config": {}}
+
+    async def handle_peek(request):
+        return web.json_response(peek)
+
+    runner_app = web.Application()
+    runner_app.router.add_get("/active-runs/+peek", handle_peek)
+    runner_client = await aiohttp_client(runner_app)
+    client = await create_client(
+        aiohttp_client, db, runner_url=str(runner_client.make_url("/"))
+    )
+
+    resp = await client.get("/active-runs/+peek")
+    assert (resp.status, await resp.json()) == (200, peek)
+
+
 async def test_publish_mode_needs_admin(aiohttp_client, db):
     publisher_calls: list[str] = []
     publisher_app = web.Application()

@@ -926,7 +926,7 @@ class PeekSchema(Schema):
 
 
 @docs(summary="Show the item that would be assigned next")
-@response_schema(PeekSchema(), 201)
+@response_schema(PeekSchema(), 200)
 @routes.get("/active-runs/+peek")
 async def handle_run_peek(request):
     span = aiozipkin.request_span(request)
@@ -934,7 +934,7 @@ async def handle_run_peek(request):
     with span.new_child("forward-runner"):
         try:
             async with request.app["http_client_session"].get(url) as resp:
-                if resp.status != 201:
+                if resp.status != 200:
                     try:
                         internal_error = await resp.json()
                     except ContentTypeError:
@@ -947,7 +947,7 @@ async def handle_run_peek(request):
                         ret["reason"] = internal_error["reason"]
                     return web.json_response(ret, status=400)
                 assignment = await resp.json()
-                return web.json_response(assignment, status=201)
+                return web.json_response(assignment)
         except (ClientConnectorError, ServerDisconnectedError) as e:
             return web.json_response(
                 {"reason": f"unable to contact runner: {e}"}, status=502

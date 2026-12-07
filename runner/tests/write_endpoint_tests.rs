@@ -2532,7 +2532,7 @@ async fn assign_sends_no_colocated_branches_for_unopenable_branch() {
     );
 }
 
-/// `GET /active-runs/+peek` returns 201 + the peek envelope when a
+/// `GET /active-runs/+peek` returns 200 + the peek envelope when a
 /// queue item is available, and 503 with `{reason: "queue empty"}`
 /// when it isn't. The peek shape is
 /// `{queue_item, vcs_info, build_config, estimated_duration}` --
@@ -2568,7 +2568,7 @@ async fn peek_returns_queue_item_shape_when_available() {
         .unwrap();
     let response = app.oneshot(req).await.unwrap();
 
-    assert_eq!(response.status(), StatusCode::CREATED);
+    assert_eq!(response.status(), StatusCode::OK);
     let body = get_body(response).await;
     for key in ["queue_item", "vcs_info", "build_config"] {
         assert!(
