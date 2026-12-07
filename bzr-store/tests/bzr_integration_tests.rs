@@ -103,6 +103,65 @@ test_with_database! {
 
 test_with_database! {
     schema = Core;
+    async fn test_admin_unknown_revision_is_404(test_db: TestDatabase) {
+        seed_codebase(test_db.pool(), "foo").await;
+
+        let tmp = TempDir::new().unwrap();
+        let (rev1, _rev2) = build_two_commit_branch(&tmp.path().join("foo"));
+
+        let cfg = build_config(tmp.path(), test_db_url(&test_db));
+        let (admin, _public) = create_applications(cfg, janitor_config_with_campaign())
+            .await
+            .unwrap();
+
+        let mut got = Vec::new();
+        for path in [
+            format!("/foo/diff?old={}&new=no-such-rev", rev1),
+            format!("/foo/diff?old=no-such-rev&new={}", rev1),
+            "/foo/revision-info?old=null:&new=no-such-rev".to_string(),
+            format!("/foo/revision-info?old=no-such-rev&new={}", rev1),
+            format!("/foo/revision-info?old=null:&new={}", rev1),
+        ] {
+            let resp = send(&admin, get(&path)).await;
+            let status = resp.status().as_u16();
+            let body: serde_json::Value = body_json(resp).await;
+            got.push((path, status, body["error"].clone()));
+        }
+        assert_eq!(
+            got,
+            vec![
+                (
+                    format!("/foo/diff?old={}&new=no-such-rev", rev1),
+                    404,
+                    "Revision not found".into()
+                ),
+                (
+                    format!("/foo/diff?old=no-such-rev&new={}", rev1),
+                    404,
+                    "Revision not found".into()
+                ),
+                (
+                    "/foo/revision-info?old=null:&new=no-such-rev".to_string(),
+                    404,
+                    "Revision not found".into()
+                ),
+                (
+                    format!("/foo/revision-info?old=no-such-rev&new={}", rev1),
+                    404,
+                    "Revision not found".into()
+                ),
+                (
+                    format!("/foo/revision-info?old=null:&new={}", rev1),
+                    200,
+                    serde_json::Value::Null
+                ),
+            ]
+        );
+    }
+}
+
+test_with_database! {
+    schema = Core;
     async fn test_admin_set_remote_persists_parent_location(test_db: TestDatabase) {
         // `handle_set_bzr_remote` writes `parent_location` on the
         // branch at <codebase>/<remote>. Verify the value sticks by
