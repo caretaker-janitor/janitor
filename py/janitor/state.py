@@ -26,7 +26,7 @@ from typing import Any, Optional
 
 import asyncpg
 import asyncpg.pool
-from aiohttp.web import HTTPServiceUnavailable, middleware
+from aiohttp.web import HTTPBadRequest, HTTPServiceUnavailable, middleware
 from aiohttp_openmetrics import Counter
 from breezy import urlutils
 from debian.changelog import Version
@@ -262,4 +262,8 @@ async def asyncpg_error_middleware(request, handler):
         insufficient_resources_counter.inc()
         traceback.print_exc()
         raise HTTPServiceUnavailable(text=str(e)) from e
+    except asyncpg.CharacterNotInRepertoireError as e:
+        # A text value PostgreSQL cannot store, such as a NUL byte in a
+        # query parameter.
+        raise HTTPBadRequest(text=str(e)) from e
     return resp

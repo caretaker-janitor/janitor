@@ -144,6 +144,28 @@ async def test_codebase_query_redirect_empty_param_returns_400(
     assert resp.status == 400
 
 
+async def test_nul_byte_in_a_parameter_returns_400(aiohttp_client, database_location):
+    _private_app, app = await create_app(
+        config=create_config(database_location), redis=FakeRedis()
+    )
+    client = await aiohttp_client(app)
+    statuses = {}
+    for path in [
+        "/cupboard/rejected?campaign=%00",
+        "/cupboard/rejected?campaign=nope",
+        "/cupboard/run/%00/",
+        "/lintian-fixes/c/%00/",
+    ]:
+        resp = await client.get(URL(path, encoded=True), allow_redirects=False)
+        statuses[path] = resp.status
+    assert statuses == {
+        "/cupboard/rejected?campaign=%00": 400,
+        "/cupboard/rejected?campaign=nope": 200,
+        "/cupboard/run/%00/": 400,
+        "/lintian-fixes/c/%00/": 400,
+    }
+
+
 async def test_private_ready(aiohttp_client):
     private_app, _app = await create_app(config=create_config(), redis=FakeRedis())
     client = await aiohttp_client(private_app)
