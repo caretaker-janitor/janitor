@@ -9,12 +9,17 @@ use tracing::info;
 /// Repository manager handles Git repository operations
 pub struct RepositoryManager {
     base_path: PathBuf,
+    /// Held while a remote is changed, see `set_remote`.
+    remote_lock: std::sync::Mutex<()>,
 }
 
 impl RepositoryManager {
     /// Create a new repository manager
     pub fn new(base_path: PathBuf) -> Self {
-        Self { base_path }
+        Self {
+            base_path,
+            remote_lock: std::sync::Mutex::new(()),
+        }
     }
 
     /// Get the path for a repository
@@ -76,14 +81,26 @@ impl RepositoryManager {
 
     /// Write remote URL + default fetch refspec.
     pub fn set_remote(&self, codebase: &CodebaseName, name: &str, url: &str) -> Result<()> {
+        // libgit2 locks the config file for each write, not across the
+        // writes here, so parallel calls have to wait for each other.
+        let _guard = self.remote_lock.lock().unwrap_or_else(|e| e.into_inner());
         let repo = self.open_or_create(codebase)?;
 
-        if repo.find_remote(name).is_ok() {
-            repo.remote_delete(name)?;
+        // Drop the old fetch refspecs first, also when the remote has no
+        // URL left: an earlier remote_delete fails on a fetch refspec
+        // listed more than once, after it has removed the URL.
+        let mut config = repo.config()?.open_level(git2::ConfigLevel::Local)?;
+        match config.remove_multivar(&format!("remote.{}.fetch", name), ".*") {
+            Err(e) if e.code() != git2::ErrorCode::NotFound => return Err(e.into()),
+            _ => {}
         }
-
         let fetch_refspec = format!("+refs/heads/*:refs/remotes/{}/*", name);
-        repo.remote_with_fetch(name, url, &fetch_refspec)?;
+        if repo.find_remote(name).is_ok() {
+            repo.remote_set_url(name, url)?;
+            repo.remote_add_fetch(name, &fetch_refspec)?;
+        } else {
+            repo.remote_with_fetch(name, url, &fetch_refspec)?;
+        }
         info!("Set remote '{}' to '{}' for {}", name, url, codebase);
 
         Ok(())
@@ -236,6 +253,123 @@ mod tests {
         assert_eq!(
             manager.list_repositories().unwrap(),
             vec!["real-repo".to_string()]
+        );
+    }
+
+    fn remote_config(repo: &git2::Repository, name: &str) -> (Vec<String>, Vec<String>) {
+        let config = repo
+            .config()
+            .unwrap()
+            .open_level(git2::ConfigLevel::Local)
+            .unwrap();
+        let values = |key: &str| -> Vec<String> {
+            let mut out = Vec::new();
+            let mut entries = config.multivar(key, None).unwrap();
+            while let Some(entry) = entries.next() {
+                out.push(entry.unwrap().value().unwrap().to_string());
+            }
+            out
+        };
+        (
+            values(&format!("remote.{}.url", name)),
+            values(&format!("remote.{}.fetch", name)),
+        )
+    }
+
+    #[test]
+    fn test_set_remote_concurrently() {
+        let temp_dir = TempDir::new().unwrap();
+        let manager = std::sync::Arc::new(RepositoryManager::new(temp_dir.path().to_path_buf()));
+        let codebase = CodebaseName::new("foo").unwrap();
+        let repo = manager.open_or_create(&codebase).unwrap();
+
+        let threads: Vec<_> = (0..20)
+            .map(|i| {
+                let manager = manager.clone();
+                let codebase = codebase.clone();
+                std::thread::spawn(move || {
+                    manager
+                        .set_remote(&codebase, "test", &format!("https://example.com/x{}", i))
+                        .map_err(|e| e.to_string())
+                })
+            })
+            .collect();
+        let errors: Vec<String> = threads
+            .into_iter()
+            .filter_map(|t| t.join().unwrap().err())
+            .collect();
+        assert_eq!(errors, Vec::<String>::new());
+
+        manager
+            .set_remote(&codebase, "test", "https://example.com/last")
+            .unwrap();
+        assert_eq!(
+            remote_config(&repo, "test"),
+            (
+                vec!["https://example.com/last".to_string()],
+                vec!["+refs/heads/*:refs/remotes/test/*".to_string()]
+            )
+        );
+    }
+
+    #[test]
+    fn test_set_remote_with_repeated_fetch_refspec() {
+        let temp_dir = TempDir::new().unwrap();
+        let manager = RepositoryManager::new(temp_dir.path().to_path_buf());
+        let codebase = CodebaseName::new("foo").unwrap();
+        let repo = manager.open_or_create(&codebase).unwrap();
+        repo.remote_with_fetch(
+            "test",
+            "https://example.com/old",
+            "+refs/heads/*:refs/remotes/test/*",
+        )
+        .unwrap();
+        for _ in 0..2 {
+            repo.remote_add_fetch("test", "+refs/heads/*:refs/remotes/test/*")
+                .unwrap();
+        }
+        assert_eq!(remote_config(&repo, "test").1.len(), 3);
+
+        manager
+            .set_remote(&codebase, "test", "https://example.com/new")
+            .unwrap();
+        assert_eq!(
+            remote_config(&repo, "test"),
+            (
+                vec!["https://example.com/new".to_string()],
+                vec!["+refs/heads/*:refs/remotes/test/*".to_string()]
+            )
+        );
+    }
+
+    #[test]
+    fn test_set_remote_after_failed_delete() {
+        let temp_dir = TempDir::new().unwrap();
+        let manager = RepositoryManager::new(temp_dir.path().to_path_buf());
+        let codebase = CodebaseName::new("foo").unwrap();
+        let repo = manager.open_or_create(&codebase).unwrap();
+        repo.remote_with_fetch(
+            "test",
+            "https://example.com/old",
+            "+refs/heads/*:refs/remotes/test/*",
+        )
+        .unwrap();
+        for _ in 0..2 {
+            repo.remote_add_fetch("test", "+refs/heads/*:refs/remotes/test/*")
+                .unwrap();
+        }
+        assert!(repo.remote_delete("test").is_err());
+        assert_eq!(remote_config(&repo, "test").0, Vec::<String>::new());
+
+        manager
+            .set_remote(&codebase, "test", "https://example.com/new")
+            .unwrap();
+        assert_eq!(
+            remote_config(&repo, "test"),
+            (
+                vec!["https://example.com/new".to_string()],
+                vec!["+refs/heads/*:refs/remotes/test/*".to_string()]
+            )
         );
     }
 
