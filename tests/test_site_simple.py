@@ -852,6 +852,41 @@ async def test_result_file_artifact_from_runner(aiohttp_client, database_locatio
     ]
 
 
+async def test_result_file_artifact_name_with_slash(aiohttp_client, database_location):
+    seen_paths = []
+
+    async def handle(request):
+        seen_paths.append(request.path)
+        return web.Response(body=b"contents", content_type="application/octet-stream")
+
+    runner_app = web.Application()
+    runner_app.router.add_get("/{tail:.*}", handle)
+    runner_client = await aiohttp_client(runner_app)
+    _private_app, app = await create_app(
+        config=create_config(database_location),
+        redis=FakeRedis(),
+        runner_url=str(runner_client.make_url("/")),
+    )
+    client = await aiohttp_client(app)
+
+    statuses = {}
+    for name in [
+        "foo.deb",
+        "..%2F..%2F..%2Fadmin%2Fworkers",
+        "%2E%2E/%2E%2E/%2E%2E/admin/workers",
+    ]:
+        resp = await client.get(
+            URL(f"/lintian-fixes/pkg/pkg/run-id/{name}", encoded=True)
+        )
+        statuses[name] = resp.status
+    assert statuses == {
+        "foo.deb": 200,
+        "..%2F..%2F..%2Fadmin%2Fworkers": 404,
+        "%2E%2E/%2E%2E/%2E%2E/admin/workers": 404,
+    }
+    assert seen_paths == ["/runs/run-id/artifacts/foo.deb"]
+
+
 async def test_repo_list(aiohttp_client):
     repositories = {"git": ["bar", "foo"], "bzr": ["baz"]}
 

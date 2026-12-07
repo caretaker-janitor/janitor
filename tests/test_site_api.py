@@ -755,6 +755,45 @@ async def test_runner_log_index(aiohttp_client, db):
     assert await resp.json() == {"reason": "No such run: r2"}
 
 
+async def test_encoded_slash_in_path_value(aiohttp_client, db):
+    seen_paths: list[str] = []
+
+    async def handle(request):
+        seen_paths.append(request.path)
+        return web.json_response({})
+
+    backend_app = web.Application()
+    backend_app.router.add_get("/{tail:.*}", handle)
+    backend_client = await aiohttp_client(backend_app)
+    backend_url = str(backend_client.make_url("/"))
+    client = await create_client(
+        aiohttp_client, db, runner_url=backend_url, publisher_url=backend_url
+    )
+
+    statuses = {}
+    for path in [
+        "/cupboard/api/publish/p1",
+        "/cupboard/api/publish/..%2Fadmin",
+        "/cupboard/api/publish/%2E%2E",
+        "/cupboard/api/active-runs/r1/log/",
+        "/cupboard/api/active-runs/..%2F..%2Fadmin%2Fworkers/log/",
+        "/cupboard/api/active-runs/r1/log/..%2F..%2Fadmin%2Fworkers",
+        "/api/run/..%2F..%2Fadmin%2Fworkers/logs",
+    ]:
+        resp = await client.get(URL(path, encoded=True))
+        statuses[path] = resp.status
+    assert statuses == {
+        "/cupboard/api/publish/p1": 200,
+        "/cupboard/api/publish/..%2Fadmin": 404,
+        "/cupboard/api/publish/%2E%2E": 404,
+        "/cupboard/api/active-runs/r1/log/": 200,
+        "/cupboard/api/active-runs/..%2F..%2Fadmin%2Fworkers/log/": 404,
+        "/cupboard/api/active-runs/r1/log/..%2F..%2Fadmin%2Fworkers": 404,
+        "/api/run/..%2F..%2Fadmin%2Fworkers/logs": 404,
+    }
+    assert seen_paths == ["/publish/p1", "/log/r1"]
+
+
 async def _runner_client(aiohttp_client, received, responses):
     """Start a runner that records POST bodies and answers from `responses`."""
     runner_app = web.Application()

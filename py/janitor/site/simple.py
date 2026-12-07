@@ -258,6 +258,10 @@ async def handle_result_file(request):
 
 
 async def serve_artifact(request, run_id, filename):
+    # The runner's artifact names are a single path segment, and a "/" or
+    # ".." here would reach other runner paths.
+    if "/" in filename or filename in (".", ".."):
+        raise web.HTTPNotFound(text=f"No artifact {filename} for run {run_id}")
     if request.app["runner_url"] is None:
         raise web.HTTPServiceUnavailable(text="no runner configured")
     url = URL(request.app["runner_url"]) / "runs" / run_id / "artifacts" / filename

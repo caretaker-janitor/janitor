@@ -61,6 +61,16 @@ from .setup import setup_postgres
 routes = web.RouteTableDef()
 
 
+@web.middleware
+async def single_segment_middleware(request, handler):
+    # aiohttp matches routes before it decodes %2F, so a value can hold a
+    # "/" and would then add path segments to the backend URL built from it.
+    for value in request.match_info.values():
+        if "/" in value or value in (".", ".."):
+            raise web.HTTPNotFound()
+    return await handler(request)
+
+
 async def request_backend(request, method, url, backend, **kwargs):
     try:
         async with request.app["http_client_session"].request(
@@ -551,7 +561,13 @@ def create_app(
     db=None,
 ) -> web.Application:
     trailing_slash_redirect = normalize_path_middleware(append_slash=True)
-    app = web.Application(middlewares=[trailing_slash_redirect, api_token_middleware])
+    app = web.Application(
+        middlewares=[
+            trailing_slash_redirect,
+            single_segment_middleware,
+            api_token_middleware,
+        ]
+    )
     app.router.add_routes(routes)
 
     async def persistent_session(app):

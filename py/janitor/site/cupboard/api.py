@@ -61,6 +61,7 @@ from ..api import (
     post_schedule,
     request_backend,
     schedule_answer,
+    single_segment_middleware,
 )
 from ..api_tokens import api_token_middleware
 from ..common import MAX_PSQL_BIGINT, render_template_for_request
@@ -927,7 +928,7 @@ async def handle_get_active_run(request):
 
 
 def create_app(*, config, publisher_url, runner_url, db=None):
-    app = web.Application(middlewares=[api_token_middleware])
+    app = web.Application(middlewares=[single_segment_middleware, api_token_middleware])
     app["config"] = config
     app.router.add_routes(routes)
     if publisher_url:
