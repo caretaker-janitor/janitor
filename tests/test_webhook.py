@@ -51,7 +51,7 @@ async def test_main_tries_each_codebase_with_a_branch(aiohttp_server, caplog, tm
     assert caplog.messages == [f"Ignoring branch with unknown forge: {branch.user_url}"]
 
 
-async def test_get_codebases_by_change_queries_runner(aiohttp_server):
+async def test_get_codebases_by_urls_queries_runner(aiohttp_server):
     captured = {}
 
     async def handle_codebases(request):
@@ -65,13 +65,11 @@ async def test_get_codebases_by_change_queries_runner(aiohttp_server):
     app.router.add_get("/codebases", handle_codebases)
     server = await aiohttp_server(app)
 
-    change = webhook.GitChange(
-        urls=["https://example.invalid/cb/", "https://example.invalid/other"],
-        after=b"a" * 40,
-    )
     async with ClientSession() as session:
-        rows = await webhook.get_codebases_by_change(
-            session, str(server.make_url("/")), change
+        rows = await webhook.get_codebases_by_urls(
+            session,
+            str(server.make_url("/")),
+            ["https://example.invalid/cb/", "https://example.invalid/other"],
         )
     assert rows == [{"name": "cb", "branch_url": "https://example.invalid/cb"}]
     # Each candidate is passed both with and without a trailing slash.
@@ -80,6 +78,56 @@ async def test_get_codebases_by_change_queries_runner(aiohttp_server):
         "https://example.invalid/cb/",
         "https://example.invalid/other",
         "https://example.invalid/other/",
+    ]
+
+
+async def test_parse_webhook_matches_rows_to_their_ref(aiohttp_client):
+    repo = "https://git.launchpad.net/~user/example/+git/example"
+    codebases = [
+        {"name": name, "branch_url": f"{repo},branch={name}", "vcs_last_revision": rev}
+        for name, rev in [("a", "git-v1:" + "1" * 40), ("b", "git-v1:" + "1" * 40)]
+    ]
+
+    async def handle_codebases(request):
+        branch_urls = request.query.getall("branch_url")
+        return web.json_response(
+            [row for row in codebases if row["branch_url"] in branch_urls]
+        )
+
+    runner = web.Application()
+    runner.router.add_get("/codebases", handle_codebases)
+    runner_client = await aiohttp_client(runner)
+
+    async def handle_webhook(request):
+        async with ClientSession() as session:
+            rows = [
+                list(row)
+                async for row in webhook.parse_webhook(
+                    request, session, str(runner_client.make_url("/"))
+                )
+            ]
+        return web.json_response(rows)
+
+    app = web.Application()
+    app.router.add_post("/webhook", handle_webhook)
+    client = await aiohttp_client(app)
+    resp = await client.post(
+        "/webhook",
+        headers={"X-Launchpad-Event-Type": "git:push:0.1"},
+        json={
+            "git_repository": "/~user/example/+git/example",
+            "git_repository_path": "~user/example/+git/example",
+            "ref_changes": {
+                "refs/heads/a": {"new": {"commit_sha1": "1" * 40}},
+                "refs/heads/b": {"new": {"commit_sha1": "2" * 40}},
+            },
+        },
+    )
+    # Both refs are looked up in one request, and each row is known only if
+    # it is at the commit of its own ref.
+    assert await resp.json() == [
+        ["a", repo + ",branch=a", True],
+        ["b", repo + ",branch=b", False],
     ]
 
 

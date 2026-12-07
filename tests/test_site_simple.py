@@ -405,6 +405,98 @@ async def test_webhook_gitlab_push_matches_codebase(aiohttp_client, database_loc
     )
 
 
+async def test_webhook_launchpad_push_looks_up_refs_together(
+    aiohttp_client, aiohttp_server, database_location
+):
+    repo = "https://git.launchpad.net/~user/example/+git/example"
+    codebases = [
+        {"name": "main", "branch_url": repo + ",branch=main"},
+        {"name": "default", "branch_url": repo + "/"},
+    ]
+    lookups = []
+
+    async def handle_codebases(request):
+        branch_urls = request.query.getall("branch_url")
+        lookups.append(len(branch_urls))
+        return web.json_response(
+            [row for row in codebases if row["branch_url"] in branch_urls]
+        )
+
+    runner = web.Application()
+    runner.router.add_get("/codebases", handle_codebases)
+    # hyper, which the runner uses, refuses request URIs longer than 65534 bytes.
+    runner_server = await aiohttp_server(runner, max_line_size=65534)
+    _private_app, app = await create_app(
+        config=create_config(database_location),
+        redis=FakeRedis(),
+        runner_url=str(runner_server.make_url("/")),
+    )
+    client = await aiohttp_client(app)
+    ref_changes = {
+        f"refs/heads/branch-{i:03d}": {"new": {"commit_sha1": "1" * 40}}
+        for i in range(100)
+    }
+    for i in range(20):
+        ref_changes[f"refs/heads/{i:03d}-{'x' * 996}"] = {
+            "new": {"commit_sha1": "2" * 40}
+        }
+    ref_changes["refs/heads/main"] = {"new": {"commit_sha1": "0" * 40}}
+    resp = await client.post(
+        "/webhook",
+        headers={"X-Launchpad-Event-Type": "git:push:0.1"},
+        json={
+            "git_repository": "/~user/example/+git/example",
+            "git_repository_path": "~user/example/+git/example",
+            "ref_changes": ref_changes,
+        },
+    )
+    assert (resp.status, await resp.json()) == (
+        200,
+        {"rescheduled": {}, "urls": [repo + ",branch=main", repo + "/"]},
+    )
+    # 121 refs with a URL for each of the 2 base URLs, then 1 change for each
+    # base URL. Every URL is sent with and without a trailing slash. The 100
+    # short refs take 2 requests, and the refs with 1000 character branch names
+    # go 3 to a request.
+    assert lookups == [224, 176] + [12] * 6 + [16]
+
+
+async def test_webhook_launchpad_push_with_too_many_refs(
+    aiohttp_client, aiohttp_server, database_location
+):
+    lookups = []
+
+    async def handle_codebases(request):
+        lookups.append(request.query.getall("branch_url"))
+        return web.json_response([])
+
+    runner = web.Application()
+    runner.router.add_get("/codebases", handle_codebases)
+    runner_server = await aiohttp_server(runner, max_line_size=65534)
+    _private_app, app = await create_app(
+        config=create_config(database_location),
+        redis=FakeRedis(),
+        runner_url=str(runner_server.make_url("/")),
+    )
+    client = await aiohttp_client(app)
+    # Each of these refs needs a request of its own.
+    ref_changes = {
+        f"refs/heads/{i:03d}-{'x' * 4000}": {"new": {"commit_sha1": "1" * 40}}
+        for i in range(101)
+    }
+    resp = await client.post(
+        "/webhook",
+        headers={"X-Launchpad-Event-Type": "git:push:0.1"},
+        json={
+            "git_repository": "/~user/example/+git/example",
+            "git_repository_path": "~user/example/+git/example",
+            "ref_changes": ref_changes,
+        },
+    )
+    assert (resp.status, await resp.text()) == (400, "Webhook lists too many refs")
+    assert lookups == []
+
+
 async def test_candidates_with_multiple_unscored_does_not_500(
     aiohttp_client, database_location
 ):

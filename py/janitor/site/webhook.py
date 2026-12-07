@@ -223,18 +223,44 @@ def get_changes_from_gitlab_webhook(body):
     return [GitChange(urls, body["after"].encode())]
 
 
-async def get_codebases_by_change(
+# hyper, which the runner uses, refuses request URIs longer than 65534 bytes.
+# Each URL is sent with and without a trailing slash, and percent-encoding at
+# most triples it, so this many bytes of URLs fit in one request.
+LOOKUP_BATCH_BYTES = 8000
+
+# The most runner requests one webhook may make.
+MAX_LOOKUPS = 100
+
+
+def batch_changes(changes):
+    """Group changes so that the URLs of each group fit in one request."""
+    batch: list[Union[GitChange, BzrChange]] = []
+    size = 0
+    for change in changes:
+        change_size = sum(
+            len(url.encode("utf-8", "surrogatepass")) for url in change.urls
+        )
+        if batch and size + change_size > LOOKUP_BATCH_BYTES:
+            yield batch
+            batch, size = [], 0
+        batch.append(change)
+        size += change_size
+    if batch:
+        yield batch
+
+
+async def get_codebases_by_urls(
     session: ClientSession,
     runner_url: str,
-    change: Union[GitChange, BzrChange],
+    urls: list[str],
 ) -> list[dict]:
-    """Look up codebases matching any of the branch URLs in ``change``.
+    """Look up codebases matching any of ``urls``.
 
     Queries the runner's ``GET /codebases?branch_url=...`` endpoint,
     passing each candidate URL as a repeated query parameter.
     """
     candidates = []
-    for url in change.urls:
+    for url in urls:
         candidates.extend([url.rstrip("/"), url.rstrip("/") + "/"])
     if not candidates:
         return []
@@ -386,12 +412,25 @@ async def parse_webhook(request, session: ClientSession, runner_url: Optional[st
     if runner_url is None:
         raise web.HTTPServiceUnavailable(text="no runner configured")
 
-    for change in changes:
-        after = change.after_revision_id()
-        revision = after.decode("utf-8") if after is not None else None
-        for row in await get_codebases_by_change(session, runner_url, change):
-            known = revision is not None and revision == row.get("vcs_last_revision")
-            yield row["name"], row["branch_url"], known
+    batches = list(batch_changes(changes))
+    if len(batches) > MAX_LOOKUPS:
+        raise web.HTTPBadRequest(text="Webhook lists too many refs")
+
+    for batch in batches:
+        rows = await get_codebases_by_urls(
+            session, runner_url, [url for change in batch for url in change.urls]
+        )
+        for change in batch:
+            after = change.after_revision_id()
+            revision = after.decode("utf-8") if after is not None else None
+            urls = {url.rstrip("/") for url in change.urls}
+            for row in rows:
+                if row["branch_url"].rstrip("/") not in urls:
+                    continue
+                known = revision is not None and revision == row.get(
+                    "vcs_last_revision"
+                )
+                yield row["name"], row["branch_url"], known
 
 
 async def get_codebases(runner_url):
