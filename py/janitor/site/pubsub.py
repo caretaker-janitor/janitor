@@ -17,7 +17,7 @@
 import asyncio
 import json
 
-from aiohttp import web
+from aiohttp import WSMsgType, web
 from aiohttp_openmetrics import Counter, Gauge
 
 NOTIFICATION_QUEUE_SIZE = 100
@@ -70,18 +70,38 @@ class Topic:
             queue.put_nowait(message)
 
 
+async def _read_until_closed(ws: web.WebSocketResponse) -> None:
+    # aiohttp answers pings and the close frame while receiving.
+    async for msg in ws:
+        if msg.type == WSMsgType.ERROR:
+            break
+
+
 async def pubsub_handler(topic: Topic, request) -> web.WebSocketResponse:
     ws = web.WebSocketResponse()
     await ws.prepare(request)
 
-    with Subscription(topic) as queue:
-        while True:
-            msg = await queue.get()
-            try:
-                await ws.send_str(json.dumps(msg))
-            except TypeError as e:
-                raise TypeError(f"not jsonable: {msg!r}") from e
-            except ConnectionResetError:
-                break
+    reader = asyncio.create_task(_read_until_closed(ws))
+    getter = None
+    try:
+        with Subscription(topic) as queue:
+            while True:
+                getter = asyncio.create_task(queue.get())
+                await asyncio.wait(
+                    [getter, reader], return_when=asyncio.FIRST_COMPLETED
+                )
+                if not getter.done():
+                    break
+                msg = getter.result()
+                try:
+                    await ws.send_str(json.dumps(msg))
+                except TypeError as e:
+                    raise TypeError(f"not jsonable: {msg!r}") from e
+                except ConnectionResetError:
+                    break
+    finally:
+        reader.cancel()
+        if getter is not None:
+            getter.cancel()
 
     return ws
