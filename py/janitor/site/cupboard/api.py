@@ -384,8 +384,15 @@ async def handle_workers_list(request):
     return web.json_response(workers)
 
 
+# The name goes into the URL path to delete the worker, and aiohttp
+# refuses request lines over 8190 bytes.
+MAX_WORKER_NAME_LENGTH = 255
+
+
 class WorkerAddSchema(Schema):
-    name = fields.Str(required=True)
+    name = fields.Str(
+        required=True, validate=validate.Length(min=1, max=MAX_WORKER_NAME_LENGTH)
+    )
     link = fields.Url()
 
 
@@ -406,6 +413,10 @@ async def handle_workers_add(request):
         name = post["name"]
     except KeyError as e:
         raise web.HTTPBadRequest(text="name not specified") from e
+    if not 1 <= len(name) <= MAX_WORKER_NAME_LENGTH:
+        raise web.HTTPBadRequest(
+            text=f"name must be 1 to {MAX_WORKER_NAME_LENGTH} characters long"
+        )
     link = post.get("link") or None
     password = secrets.token_urlsafe(24)
     async with request.app["pool"].acquire() as conn:

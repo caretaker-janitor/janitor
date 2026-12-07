@@ -788,6 +788,28 @@ async def test_workers_add_without_link(aiohttp_client, db):
     assert row["link"] is None
 
 
+@pytest.mark.parametrize("length", [0, 256, 9976])
+async def test_workers_add_bad_name_length(aiohttp_client, db, length):
+    client = await create_api_client(aiohttp_client, db, user=ADMIN_USER)
+    resp = await client.post("/workers", data={"name": "x" * length})
+    assert (resp.status, await resp.text()) == (
+        400,
+        "name must be 1 to 255 characters long",
+    )
+    async with db.acquire() as conn:
+        assert await conn.fetchval("SELECT count(*) FROM worker") == 0
+
+
+async def test_workers_add_and_delete_longest_name(aiohttp_client, db):
+    # Four UTF-8 bytes per character, each percent-encoded in the path.
+    name = "\U0001f600" * 255
+    client = await create_api_client(aiohttp_client, db, user=ADMIN_USER)
+    resp = await client.post("/workers", data={"name": name})
+    assert resp.status == 201
+    resp = await client.delete(f"/workers/{name}")
+    assert (resp.status, await resp.json()) == (200, {"name": name})
+
+
 async def test_workers_add_duplicate(aiohttp_client, db):
     client = await create_api_client(aiohttp_client, db, user=ADMIN_USER)
     async with db.acquire() as conn:
