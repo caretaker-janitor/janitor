@@ -1831,11 +1831,13 @@ pub(crate) async fn check_straggler(
 #[derive(serde::Deserialize, Default, utoipa::IntoParams)]
 #[into_params(parameter_in = Query)]
 struct CheckStragglersQuery {
+    // An i32 fits both chrono::Duration::days and the PgInterval days
+    // field, so a larger value is refused with 400 by the extractor.
     #[serde(default = "default_ndays")]
-    ndays: i64,
+    ndays: i32,
 }
 
-fn default_ndays() -> i64 {
+fn default_ndays() -> i32 {
     5
 }
 
@@ -1848,6 +1850,7 @@ fn default_ndays() -> i64 {
     params(CheckStragglersQuery),
     responses(
         (status = 200, description = "URLs of the merge proposals that will be rescanned", body = Vec<String>),
+        (status = 400, description = "Invalid ndays", body = String, content_type = "text/plain"),
         (status = 500, description = "Database error", body = ErrorResponse),
     )
 )]
@@ -1860,7 +1863,7 @@ async fn check_stragglers(
             .await;
 
     let urls = match proposal_info_manager
-        .iter_outdated_proposal_info_urls(chrono::Duration::days(query.ndays))
+        .iter_outdated_proposal_info_urls(chrono::Duration::days(query.ndays.into()))
         .await
     {
         Ok(urls) => urls,

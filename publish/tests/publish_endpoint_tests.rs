@@ -1549,3 +1549,29 @@ test_with_database! {
         }
     }
 }
+
+test_with_database! {
+    schema = Core;
+    async fn check_stragglers_refuses_ndays_out_of_range(test_db: TestDatabase) {
+        let app = build_app(test_db.pool().clone()).await;
+
+        let mut statuses = Vec::new();
+        for ndays in ["9223372036854775807", "2147483648", "2147483647"] {
+            let req = Request::builder()
+                .method("POST")
+                .uri(format!("/check-stragglers?ndays={ndays}"))
+                .body(Body::empty())
+                .unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            statuses.push((ndays, resp.status()));
+        }
+        assert_eq!(
+            statuses,
+            vec![
+                ("9223372036854775807", StatusCode::BAD_REQUEST),
+                ("2147483648", StatusCode::BAD_REQUEST),
+                ("2147483647", StatusCode::OK),
+            ]
+        );
+    }
+}
