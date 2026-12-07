@@ -51,6 +51,8 @@ impl From<object_store::Error> for Error {
     fn from(e: object_store::Error) -> Self {
         match e {
             object_store::Error::NotFound { .. } => Error::ArtifactsMissing,
+            // A name too long for the file system names no artifact.
+            e if is_invalid_filename(&e) => Error::ArtifactsMissing,
             e if is_timeout(&e) => Error::Timeout(e.to_string()),
             e => Error::Other(e.to_string()),
         }
@@ -63,6 +65,19 @@ fn is_timeout(e: &(dyn std::error::Error + 'static)) -> bool {
     while let Some(e) = source {
         if e.downcast_ref::<HttpError>()
             .is_some_and(|e| e.kind() == HttpErrorKind::Timeout)
+        {
+            return true;
+        }
+        source = e.source();
+    }
+    false
+}
+
+fn is_invalid_filename(e: &(dyn std::error::Error + 'static)) -> bool {
+    let mut source = Some(e);
+    while let Some(e) = source {
+        if e.downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::InvalidFilename)
         {
             return true;
         }

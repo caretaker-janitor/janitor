@@ -391,6 +391,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_get_name_too_long() {
+        let (_td, mgr) = setup();
+        let source = create_source_dir(&[("out.txt", b"body")]);
+        mgr.store_artifacts(&run_id("run-1"), source.path(), None)
+            .await
+            .unwrap();
+
+        let result = mgr.get_artifact(&run_id("run-1"), &"a".repeat(256)).await;
+        assert!(
+            matches!(result, Err(Error::ArtifactsMissing)),
+            "got {:?}",
+            result.err()
+        );
+    }
+
+    #[tokio::test]
     async fn test_retrieve_nonexistent() {
         let (_td, mgr) = setup();
         let retrieve_dir = TempDir::new().unwrap();

@@ -16,7 +16,6 @@ use axum::{
 use janitor_types::{Campaign, InvalidIdentifier};
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
-use tower::ServiceExt;
 use tower_http::services::ServeDir;
 use tower_http::trace::TraceLayer;
 use tracing::{debug, info, warn};
@@ -363,11 +362,21 @@ async fn serve_from_dir(
     *request.uri_mut() = format!("/{}", rest)
         .parse()
         .map_err(|_| StatusCode::BAD_REQUEST)?;
-    let Ok(response) = ServeDir::new(dir)
+    match ServeDir::new(dir)
         .append_index_html_on_directories(false)
-        .oneshot(request)
-        .await;
-    Ok(response.map(Body::new))
+        .try_call(request)
+        .await
+    {
+        Ok(response) => Ok(response.map(Body::new)),
+        // A name too long for the file system names no file.
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidFilename => {
+            Ok(StatusCode::NOT_FOUND.into_response())
+        }
+        Err(e) => {
+            warn!("Failed to read file: {}", e);
+            Err(StatusCode::INTERNAL_SERVER_ERROR)
+        }
+    }
 }
 
 /// `POST /publish` -- trigger a republish across every configured
@@ -1350,6 +1359,31 @@ mod tests {
                         uri
                     );
                 }
+            }
+        }
+
+        test_with_database! {
+            schema = Debian;
+            async fn names_too_long_for_the_file_system_are_not_found(test_db: TestDatabase) {
+                let (app, tmp) = build_app(test_db.pool().clone()).await;
+                std::fs::create_dir_all(tmp.path().join("lintian-fixes")).unwrap();
+
+                let mut got = Vec::new();
+                for len in [255, 256, 5000] {
+                    let uri = format!(
+                        "/dists/lintian-fixes/{}/binary-amd64/Packages",
+                        "a".repeat(len)
+                    );
+                    got.push((len, get(&app, &uri).await.0));
+                }
+                assert_eq!(
+                    got,
+                    vec![
+                        (255, StatusCode::NOT_FOUND),
+                        (256, StatusCode::NOT_FOUND),
+                        (5000, StatusCode::NOT_FOUND),
+                    ]
+                );
             }
         }
 
