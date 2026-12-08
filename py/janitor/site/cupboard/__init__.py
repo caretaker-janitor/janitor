@@ -353,6 +353,11 @@ async def handle_review_post(request, limit, required_only, publishable_only, **
     async with request.app["pool"].acquire() as conn:
         if "verdict" in form:
             verdict, review_comment = parse_review_form(form)
+            run_id = post["run_id"]
+            # A run id is a single path segment, and a "/" or ".." here would
+            # reach other runner paths.
+            if "/" in run_id or run_id in (".", ".."):
+                raise web.HTTPNotFound(text=f"no run {run_id}")
             try:
                 user = request["user"]["email"]
             except KeyError:
@@ -361,13 +366,13 @@ async def handle_review_post(request, limit, required_only, publishable_only, **
                 conn,
                 request.app["http_client_session"],
                 request.app["runner_url"],
-                post["run_id"],
+                run_id,
                 verdict=verdict,
                 comment=review_comment,
                 reviewer=user,
                 is_qa_reviewer=is_qa_reviewer(request),
             )
-            reviewed = await reviewed_run(conn, post["run_id"], verdict)
+            reviewed = await reviewed_run(conn, run_id, verdict)
         text = await generate_review(
             conn,
             request,

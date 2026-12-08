@@ -18,11 +18,11 @@ from .test_cupboard import _insert_codebase, _insert_run, _user_middleware
 REVIEWER = {"email": "reviewer@example.com", "name": "Reviewer", "groups": []}
 
 
-async def create_publishable_client(aiohttp_client, db):
+async def create_publishable_client(aiohttp_client, db, runner_url=None):
     app = create_app(
         config=read_config_string("oauth2_provider {}\n"),
         publisher_url=None,
-        runner_url=None,
+        runner_url=runner_url,
         differ_url=None,
         db=db,
     )
@@ -164,6 +164,37 @@ async def test_reviewed_run(db):
             "campaign": "other",
             "verdict": "reschedule",
         }
+
+
+async def test_review_post_run_id_with_slash(aiohttp_client, aiohttp_server, db):
+    received = []
+
+    async def handle(request):
+        received.append(request.path)
+        return web.json_response({})
+
+    runner_app = web.Application()
+    runner_app.router.add_post("/{tail:.*}", handle)
+    runner = await aiohttp_server(runner_app)
+    client = await create_publishable_client(
+        aiohttp_client, db, runner_url=str(runner.make_url("/"))
+    )
+    async with db.acquire() as conn:
+        await insert_review_run(conn, "somerun")
+
+    got = []
+    for run_id in ["somerun", "../kill/somerun", "..", "."]:
+        resp = await client.post(
+            "/cupboard/review", data={"run_id": run_id, "verdict": "Approve"}
+        )
+        got.append((run_id, resp.status))
+    assert got == [
+        ("somerun", 200),
+        ("../kill/somerun", 404),
+        ("..", 404),
+        (".", 404),
+    ]
+    assert received == ["/runs/somerun"]
 
 
 def test_verdict_labels_cover_form_verdicts():
