@@ -475,6 +475,9 @@ async def handle_diff(request):
 async def serve_run_diff(request, run_id):
     role = request.query.get("role", "main")
     span = tracing.request_span(request)
+    # As in fetch_run_detail, a run id is a single path segment.
+    if "/" in run_id or run_id in (".", ".."):
+        raise web.HTTPNotFound(text=f"no run {run_id}")
     url = URL(request.app["runner_url"]) / "runs" / run_id
     with span.new_child("runner:get-run"):
         async with request.app["http_client_session"].get(url) as resp:

@@ -277,6 +277,10 @@ class ReprocessResultSchema(Schema):
 async def handle_run_reprocess_logs(request):
     post = await request.post()
     run_id = request.match_info["run_id"]
+    # A run id is a single path segment, and a "/" or ".." here would reach
+    # other runner paths.
+    if "/" in run_id or run_id in (".", ".."):
+        raise web.HTTPNotFound(text=f"no run {run_id}")
     url = URL(request.app["runner_url"]) / "runs" / run_id / "reprocess-logs"
     return await request_backend(
         request,

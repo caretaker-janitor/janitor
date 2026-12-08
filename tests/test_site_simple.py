@@ -38,7 +38,7 @@ from janitor.site.pkg import generate_done_list
 from janitor.site.simple import create_app, handle_repo_list, main_async
 from janitor.vcs import RemoteBzrVcsManager, RemoteGitVcsManager
 
-from .conftest import _insert_run
+from .conftest import _insert_codebase, _insert_run
 
 
 @pytest_asyncio.fixture()
@@ -150,6 +150,38 @@ async def test_private_ready(aiohttp_client):
     resp = await client.get("/ready")
     assert resp.status == 200
     assert await resp.text() == "ok"
+
+
+async def test_generic_run_id_with_slash(aiohttp_client, database_location):
+    seen_paths = []
+
+    async def handle(request):
+        seen_paths.append(request.path)
+        return web.json_response({}, status=404)
+
+    runner_app = web.Application()
+    runner_app.router.add_get("/{tail:.*}", handle)
+    runner_client = await aiohttp_client(runner_app)
+    conn = await asyncpg.connect(database_location)
+    try:
+        await _insert_codebase(conn, "foo")
+    finally:
+        await conn.close()
+    _private_app, app = await create_app(
+        config=create_config(database_location),
+        redis=FakeRedis(),
+        runner_url=str(runner_client.make_url("/")),
+    )
+    client = await aiohttp_client(app)
+
+    for accept in ["text/html", "text/x-diff"]:
+        for run_id in ["run-id-1", "..%2F..%2Fadmin%2Fworkers", "%2E%2E"]:
+            resp = await client.get(
+                URL(f"/lintian-fixes/c/foo/{run_id}", encoded=True),
+                headers={"Accept": accept},
+            )
+            assert resp.status == 404, f"{accept} {run_id}"
+    assert seen_paths == ["/runs/run-id-1", "/runs/run-id-1"]
 
 
 @pytest.mark.parametrize("encoding", ["json", "form"])

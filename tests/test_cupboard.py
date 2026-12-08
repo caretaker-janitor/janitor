@@ -368,6 +368,26 @@ async def test_publish_history(aiohttp_client, aiohttp_server, db):
     }
 
 
+async def test_publish_id_with_slash(aiohttp_client, aiohttp_server, db):
+    seen_paths = []
+
+    async def handle(request):
+        seen_paths.append(request.path)
+        return web.json_response({}, status=404)
+
+    publisher_app = web.Application()
+    publisher_app.router.add_get("/{tail:.*}", handle)
+    publisher = await aiohttp_server(publisher_app)
+    client = await create_client(
+        aiohttp_client, db, publisher_url=str(publisher.make_url("/"))
+    )
+
+    for publish_id in ["p1", "..%2Fadmin%2Fworkers", "%2E%2E"]:
+        resp = await client.get(URL(f"/cupboard/publish/{publish_id}", encoded=True))
+        assert resp.status == 404, publish_id
+    assert seen_paths == ["/publish/p1"]
+
+
 ADMIN_GROUP_CONFIG = 'oauth2_provider { admin_group: "admins" }\n'
 
 
@@ -1138,6 +1158,28 @@ async def test_run_reprocess_logs_passes_through_runner_error(
     )
     resp = await client.post("/run/run-1/reprocess-logs")
     assert (resp.status, await resp.json()) == (404, {"reason": "no such run: run-1"})
+
+
+async def test_run_reprocess_logs_run_id_with_slash(aiohttp_client, aiohttp_server, db):
+    received = []
+
+    async def handle(request):
+        received.append(request.path)
+        return web.json_response([])
+
+    app = web.Application()
+    app.router.add_post("/{tail:.*}", handle)
+    server = await aiohttp_server(app)
+    runner_url = str(server.make_url("/"))
+    client = await create_api_client(
+        aiohttp_client, db, user=None, runner_url=runner_url
+    )
+    resp = await client.post("/run/run-1/reprocess-logs")
+    assert resp.status == 200
+    for run_id in ["..%2F..%2Fadmin%2Fruns", "%2E%2E"]:
+        resp = await client.post(URL(f"/run/{run_id}/reprocess-logs", encoded=True))
+        assert resp.status == 404, run_id
+    assert received == ["/runs/run-1/reprocess-logs"]
 
 
 async def test_reprocess_logs_bulk_requires_admin(aiohttp_client, db):

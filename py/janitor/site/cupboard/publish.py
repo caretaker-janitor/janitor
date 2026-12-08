@@ -35,6 +35,10 @@ async def write_history(client, publisher_url: str, limit: Optional[int] = None)
 
 
 async def write_publish(client, publisher_url: str, publish_id: str):
+    # A publish id is a single path segment, and a "/" or ".." here would
+    # reach other publisher paths.
+    if "/" in publish_id or publish_id in (".", ".."):
+        raise web.HTTPNotFound(text=f"no such publish: {publish_id}")
     url = URL(publisher_url) / "publish" / publish_id
     async with client.get(url) as resp:
         if resp.status == 404:

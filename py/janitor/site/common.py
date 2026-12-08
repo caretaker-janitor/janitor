@@ -244,6 +244,10 @@ def _shape_run_detail(data):
 
 async def fetch_run_detail(client, runner_url: str, run_id: str):
     """Fetch a run's detail from the runner, shaped like `get_run`."""
+    # A run id is a single path segment, and a "/" or ".." here would reach
+    # other runner paths.
+    if "/" in run_id or run_id in (".", ".."):
+        return None
     url = URL(runner_url) / "runs" / run_id
     async with client.get(url) as resp:
         if resp.status == 404:
