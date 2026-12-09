@@ -139,6 +139,12 @@ async def handle_queue(request, page):
     return ret
 
 
+def rescheduled_count(query):
+    """The number of codebases a mass reschedule without JavaScript sent back."""
+    value = query.get("rescheduled", "")
+    return int(value) if value.isdigit() else None
+
+
 @routes.get("/cupboard/never-processed", name="never-processed")
 @html_template("cupboard/never-processed.html", headers={"Vary": "Cookie"})
 async def handle_never_processed(request):
@@ -159,6 +165,7 @@ async def handle_never_processed(request):
         return {
             "never_processed": await conn.fetch(query, *args),
             "campaign": campaign,
+            "rescheduled": rescheduled_count(request.query),
         }
 
 
@@ -284,6 +291,7 @@ async def handle_result_code(request):
             "campaign": campaign,
             "include_historical": include_historical,
             "include_transient": include_transient,
+            "rescheduled": rescheduled_count(request.query),
         }
 
 

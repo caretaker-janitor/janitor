@@ -44,6 +44,7 @@ from janitor.site.cupboard import (
     generate_codebase,
     generate_history,
     handle_result_file,
+    rescheduled_count,
     routes,
 )
 from janitor.site.cupboard.api import create_app as create_api_app
@@ -1160,3 +1161,42 @@ async def test_api_swagger_documents_all_routes(aiohttp_client, db):
         for route in client.app.router.routes()
         if route.method != "HEAD" and not (route.name or "").startswith("swagger.")
     }
+
+
+async def test_mass_reschedule_without_javascript_sends_count(
+    aiohttp_client, aiohttp_server, db
+):
+    async def handle_schedule(request):
+        return web.json_response({})
+
+    runner = web.Application()
+    runner.router.add_post("/schedule", handle_schedule)
+    runner_url = str((await aiohttp_server(runner)).make_url("/"))
+    async with db.acquire() as conn:
+        for codebase in ["foo", "bar"]:
+            await _insert_codebase(conn, codebase)
+            await conn.execute(
+                "INSERT INTO candidate (codebase, campaign, command) "
+                "VALUES ($1, 'lintian-fixes', 'true')",
+                codebase,
+            )
+    client = await create_api_client(
+        aiohttp_client, db, user=ADMIN_USER, runner_url=runner_url
+    )
+    page = "http://example.com/cupboard/never-processed?campaign=lintian-fixes"
+    resp = await client.post(
+        "/mass-reschedule",
+        data={"result_code": "never-processed", "campaign": "lintian-fixes"},
+        headers={"Accept": "text/html", "Referer": page},
+        allow_redirects=False,
+    )
+    assert resp.status == 303
+    assert resp.headers["Location"] == page + "&rescheduled=2"
+
+
+@pytest.mark.parametrize(
+    "query, count",
+    [("", None), ("rescheduled=0", 0), ("rescheduled=2", 2), ("rescheduled=foo", None)],
+)
+def test_rescheduled_count(query, count):
+    assert rescheduled_count(URL("/").with_query(query).query) == count

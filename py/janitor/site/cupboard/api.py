@@ -191,7 +191,9 @@ AND """
     )
     # A form posted without scripts goes back to its page.
     if best_match == "text/html" and "Referer" in request.headers:
-        raise web.HTTPSeeOther(request.headers["Referer"])
+        raise web.HTTPSeeOther(
+            URL(request.headers["Referer"]).update_query(rescheduled=len(runs))
+        )
     return web.json_response(
         [{"codebase": run["codebase"], "campaign": run["campaign"]} for run in runs]
     )
