@@ -37,6 +37,10 @@ pub enum AuthError {
     /// UTF-8 decode error.
     #[error("UTF-8 decode error: {0}")]
     Utf8(#[from] std::str::Utf8Error),
+
+    /// The worker is still referenced by runs.
+    #[error("Worker still has runs")]
+    WorkerHasRuns,
 }
 
 /// Worker authentication service.
@@ -125,7 +129,13 @@ impl WorkerAuthService {
         let result = sqlx::query("DELETE FROM worker WHERE name = $1")
             .bind(name)
             .execute(self.database.pool())
-            .await?;
+            .await
+            .map_err(|e| match e {
+                sqlx::Error::Database(ref db) if db.is_foreign_key_violation() => {
+                    AuthError::WorkerHasRuns
+                }
+                e => AuthError::Database(e),
+            })?;
 
         if result.rows_affected() > 0 {
             log::info!("Deleted worker account: {}", name);
