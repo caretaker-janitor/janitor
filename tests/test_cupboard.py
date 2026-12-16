@@ -29,6 +29,7 @@ from janitor import utcnow
 from janitor._site import find_dist_log_failure
 from janitor.config import read_string as read_config_string
 from janitor.logs import LogRetrievalError, get_log_manager
+from janitor.queue import Queue
 from janitor.site import (
     TEMPLATE_ENV,
     classify_result_code,
@@ -301,10 +302,26 @@ async def test_queue(aiohttp_client, db):
         "avoid_hosts": [],
         "rate_limit_hosts": {"salsa.debian.org": "2099-01-01T00:00:00+00:00"},
     }
+    async with db.acquire() as conn:
+        await _insert_codebase(conn, "foo")
+        await _insert_run(
+            conn,
+            run_id="run-1",
+            codebase="foo",
+            campaign="bar",
+            start_time=datetime(2026, 11, 2, 17, 0),
+            finish_time=datetime(2026, 11, 2, 17, 5),
+            result_code="build-failed",
+        )
+        await Queue(conn).add(codebase="foo", campaign="bar", command="true")
     resp = await client.get("/cupboard/queue")
     assert resp.status == 200
 
     result = await write_queue(db, queue_status=client.app["runner_status"])
+    assert [
+        {"codebase": item.codebase, "last_run": run["id"], "description": description}
+        for (item, run, description) in result["queue"]
+    ] == [{"codebase": "foo", "last_run": "run-1", "description": "true"}]
     processing = list(result["processing"])
     # The current duration depends on the clock.
     del processing[0]["current_duration"]
