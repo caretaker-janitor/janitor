@@ -12,11 +12,10 @@ import sys
 import breezy
 import breezy.bzr
 import breezy.git  # noqa: F401
-import breezy.plugins
-import breezy.plugins.github  # noqa: F401
-import breezy.plugins.gitlab  # noqa: F401
-import breezy.plugins.launchpad  # noqa: F401
+import breezy.plugin
 from breezy.forge import ForgeLoginRequired, UnsupportedForge, iter_forge_instances
+
+breezy.plugin.load_plugins()
 
 
 def projects_to_remove(instance):
