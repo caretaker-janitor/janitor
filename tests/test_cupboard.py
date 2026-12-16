@@ -325,6 +325,14 @@ async def test_queue(aiohttp_client, db):
     assert result["avoid_hosts"] == []
     assert result["rate_limit_hosts"] == {"salsa.debian.org": datetime(2099, 1, 1)}
 
+    client.app["runner_status"] = {"avoid_hosts": ["example.com"]}
+    resp = await client.get("/cupboard/queue")
+    assert resp.status == 200
+    result = await write_queue(db, queue_status=client.app["runner_status"])
+    assert result["active_queue_ids"] == set()
+    assert result["avoid_hosts"] == ["example.com"]
+    assert result["rate_limit_hosts"] == {}
+
 
 async def test_publish_history(aiohttp_client, aiohttp_server, db):
     publisher_url = await _start_fake_publisher(aiohttp_server, publishes=[])
