@@ -74,7 +74,11 @@ async def test_main_without_setting(tmp_path, setting):
 
 
 async def test_create_app():
-    await create_app(config=create_config(), redis=FakeRedis())
+    _private_app, app = await create_app(config=create_config(), redis=FakeRedis())
+    subapps = [
+        r.get_info()["app"] for r in app.router.resources() if "app" in r.get_info()
+    ]
+    assert subapps and all(s["pool"] is app["pool"] for s in subapps)
 
 
 async def test_codebase_query_redirect(aiohttp_client, database_location):
