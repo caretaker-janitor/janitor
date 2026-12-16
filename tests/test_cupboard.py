@@ -29,6 +29,7 @@ from janitor import utcnow
 from janitor._site import find_dist_log_failure
 from janitor.config import read_string as read_config_string
 from janitor.logs import LogRetrievalError, get_log_manager
+from janitor.queue import Queue
 from janitor.site import (
     TEMPLATE_ENV,
     classify_result_code,
@@ -301,6 +302,16 @@ async def test_queue(aiohttp_client, db):
         "avoid_hosts": [],
         "rate_limit_hosts": {"salsa.debian.org": "2099-01-01T00:00:00+00:00"},
     }
+    async with db.acquire() as conn:
+        queue = Queue(conn)
+        for codebase, bucket in [("hello", "default"), ("cowsay", "manual")]:
+            await _insert_codebase(conn, codebase)
+            await queue.add(
+                codebase=codebase,
+                campaign="lintian-fixes",
+                command="true",
+                bucket=bucket,
+            )
     resp = await client.get("/cupboard/queue")
     assert resp.status == 200
 
@@ -324,6 +335,10 @@ async def test_queue(aiohttp_client, db):
     assert result["active_queue_ids"] == {1}
     assert result["avoid_hosts"] == []
     assert result["rate_limit_hosts"] == {"salsa.debian.org": datetime(2099, 1, 1)}
+    assert result["buckets"] == [
+        ("manual", 1, "Requested by hand, on the site or through the API"),
+        ("default", 1, "The normal schedule"),
+    ]
 
 
 async def test_publish_history(aiohttp_client, aiohttp_server, db):
