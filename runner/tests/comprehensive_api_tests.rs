@@ -221,6 +221,29 @@ async fn test_schedule_control_compatibility() {
     let response = app.clone().oneshot(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
     assert_eq!(get_json(response).await, json!({"reason": "Run not found"}));
+
+    for (body, status, reason) in [
+        (
+            json!({"codebase": "no-such-codebase", "main_branch_revision": "rev"}),
+            StatusCode::NOT_FOUND,
+            "Codebase not found",
+        ),
+        (
+            json!({"codebase": "control-cb", "main_branch_revision": "rev", "offset": -9.3e18}),
+            StatusCode::BAD_REQUEST,
+            "Offset out of range",
+        ),
+    ] {
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/schedule-control")
+            .header("Content-Type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), status, "{body}");
+        assert_eq!(get_json(response).await, json!({"reason": reason}));
+    }
 }
 
 /// `POST /schedule-control` with the `run_id` of a run that has no

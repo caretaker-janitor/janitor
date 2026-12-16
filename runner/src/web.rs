@@ -232,8 +232,8 @@ async fn queue_position(
     request_body = ScheduleControlRequest,
     responses(
         (status = 200, description = "Control run scheduled", body = ScheduleControlResponse),
-        (status = 400, description = "Invalid request or candidate unavailable", body = ReasonResponse),
-        (status = 404, description = "Run not found", body = ReasonResponse),
+        (status = 400, description = "Invalid request, offset out of range or candidate unavailable", body = ReasonResponse),
+        (status = 404, description = "Run or codebase not found", body = ReasonResponse),
         (status = 500, description = "Database or scheduling error", body = ErrorResponse),
     )
 )]
@@ -312,6 +312,12 @@ async fn schedule_control(
         Err(janitor::schedule::Error::CandidateUnavailable { .. }) => {
             reason(StatusCode::BAD_REQUEST, "Candidate not available")
         }
+        Err(janitor::schedule::Error::CodebaseNotFound(_)) => {
+            reason(StatusCode::NOT_FOUND, "Codebase not found")
+        }
+        Err(janitor::schedule::Error::OffsetOutOfRange(_)) => {
+            reason(StatusCode::BAD_REQUEST, "Offset out of range")
+        }
         Err(e) => {
             log::error!("do_schedule_control failed for {}: {}", codebase, e);
             error(StatusCode::INTERNAL_SERVER_ERROR, "Schedule error")
@@ -330,8 +336,8 @@ async fn schedule_control(
     request_body = ScheduleRequest,
     responses(
         (status = 200, description = "Run scheduled", body = ScheduleResponse),
-        (status = 400, description = "Invalid request or candidate unavailable", body = ReasonResponse),
-        (status = 404, description = "Run not found", body = ReasonResponse),
+        (status = 400, description = "Invalid request, offset out of range or candidate unavailable", body = ReasonResponse),
+        (status = 404, description = "Run or codebase not found", body = ReasonResponse),
         (status = 500, description = "Database or scheduling error", body = ErrorResponse),
     )
 )]
@@ -458,6 +464,12 @@ async fn schedule(
         }
         Err(janitor::schedule::Error::CandidateUnavailable { .. }) => {
             reason(StatusCode::BAD_REQUEST, "Candidate not available")
+        }
+        Err(janitor::schedule::Error::CodebaseNotFound(_)) => {
+            reason(StatusCode::NOT_FOUND, "Codebase not found")
+        }
+        Err(janitor::schedule::Error::OffsetOutOfRange(_)) => {
+            reason(StatusCode::BAD_REQUEST, "Offset out of range")
         }
         Err(e) => {
             log::error!("do_schedule failed for {}/{}: {}", campaign, codebase, e);

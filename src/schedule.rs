@@ -658,6 +658,8 @@ pub enum Error {
         campaign: Campaign,
         codebase: CodebaseName,
     },
+    CodebaseNotFound(CodebaseName),
+    OffsetOutOfRange(f64),
     SqlError(sqlx::Error),
 }
 
@@ -667,6 +669,8 @@ impl std::fmt::Display for Error {
             Error::CandidateUnavailable { campaign, codebase } => {
                 write!(f, "No candidate available for {} in {}", campaign, codebase)
             }
+            Error::CodebaseNotFound(codebase) => write!(f, "Codebase {} not found", codebase),
+            Error::OffsetOutOfRange(offset) => write!(f, "Offset {} is out of range", offset),
             Error::SqlError(e) => write!(f, "SQL error: {}", e),
         }
     }
@@ -727,7 +731,16 @@ pub async fn do_schedule(
             refresh,
             requester,
         )
-        .await?;
+        .await
+        .map_err(|e| match e {
+            sqlx::Error::Database(ref db) if db.constraint() == Some("queue_codebase_fkey") => {
+                Error::CodebaseNotFound(codebase.to_owned())
+            }
+            sqlx::Error::Database(ref db) if db.code().as_deref() == Some("22003") => {
+                Error::OffsetOutOfRange(offset)
+            }
+            e => Error::SqlError(e),
+        })?;
     Ok((offset, estimated_duration, queue_id, bucket))
 }
 

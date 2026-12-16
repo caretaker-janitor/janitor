@@ -1326,7 +1326,7 @@ async fn get_active_runs_returns_empty_array_when_idle() {
 /// `queue_wait_time`.
 #[tokio::test]
 async fn post_schedule_returns_queue_position() {
-    let Some((app, state)) = setup().await else {
+    let Some((app, state)) = setup_with_campaign().await else {
         eprintln!("skipping: no test resources");
         return;
     };
@@ -1354,7 +1354,7 @@ async fn post_schedule_returns_queue_position() {
         .header("content-type", "application/json")
         .body(Body::from(body.to_string()))
         .unwrap();
-    let response = app.oneshot(req).await.unwrap();
+    let response = app.clone().oneshot(req).await.unwrap();
 
     assert_eq!(response.status(), StatusCode::OK);
     let body = get_body(response).await;
@@ -1372,6 +1372,29 @@ async fn post_schedule_returns_queue_position() {
             body.get(key).is_some(),
             "response must include `{key}`, got {body}"
         );
+    }
+
+    for (body, status, reason) in [
+        (
+            json!({"codebase": "no-such-codebase", "campaign": "test-campaign"}),
+            StatusCode::NOT_FOUND,
+            "Codebase not found",
+        ),
+        (
+            json!({"codebase": "sched-pos-cb", "campaign": "test-campaign", "offset": -9.3e18}),
+            StatusCode::BAD_REQUEST,
+            "Offset out of range",
+        ),
+    ] {
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/schedule")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let response = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(response.status(), status, "{body}");
+        assert_eq!(get_body(response).await["reason"], reason);
     }
 }
 
