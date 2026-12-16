@@ -476,6 +476,28 @@ async def test_runner_kill_forwards_runner_error(aiohttp_client, db):
     assert await resp.json() == {"reason": "No such current run: run-1"}
 
 
+async def test_refresh_proposal_status_without_login(aiohttp_client, db):
+    seen = []
+    publisher_app = web.Application()
+
+    async def _handle_refresh_status(request):
+        seen.append(dict(await request.post()))
+        return web.Response(status=202)
+
+    publisher_app.router.add_post("/refresh-status", _handle_refresh_status)
+    publisher_client = await aiohttp_client(publisher_app)
+    client = await create_client(
+        aiohttp_client, db, publisher_url=str(publisher_client.make_url("/"))
+    )
+
+    resp = await client.post(
+        "/cupboard/api/refresh-proposal-status",
+        data={"url": "https://example.com/merge/1"},
+    )
+    assert resp.status == 202
+    assert seen == [{"url": "https://example.com/merge/1"}]
+
+
 async def test_admin_action_without_oauth2_provider_is_unauthorized(aiohttp_client, db):
     client = await create_client(
         aiohttp_client, db, user={"email": "alice@example.com", "groups": []}

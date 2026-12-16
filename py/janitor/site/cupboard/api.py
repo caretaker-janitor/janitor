@@ -575,7 +575,7 @@ class RefreshProposalStatusSchema(Schema):
 @form_schema(RefreshProposalStatusSchema())
 @routes.post("/refresh-proposal-status", name="refresh-proposal-status")
 async def handle_refresh_proposal_status(request):
-    check_logged_in(request)
+    # No login: janitor-mail-filter posts here without one.
     post = await request.post()
     try:
         mp_url = post["url"]
