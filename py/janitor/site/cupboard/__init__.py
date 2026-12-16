@@ -209,7 +209,7 @@ async def handle_result_codes(request):
         }
 
 
-@routes.get("/cupboard/failure-stages/", name="failure-stage-list")
+@routes.get("/cupboard/failure-stages", name="failure-stage-list")
 @html_template("cupboard/failure-stage-index.html", headers={"Vary": "Cookie"})
 async def handle_failure_stages(request):
     campaign = request.query.get("campaign")
@@ -494,7 +494,7 @@ async def handle_cupboard_start(request):
     return {"extra_cupboard_links": _extra_cupboard_links}
 
 
-@routes.get("/cupboard/cs/{id}/", name="cupboard-changeset")
+@routes.get("/cupboard/cs/{id}", name="cupboard-changeset")
 @html_template("cupboard/changeset.html", headers={"Vary": "Cookie"})
 async def handle_changeset(request):
     span = tracing.request_span(request)
@@ -531,7 +531,7 @@ select * from change_set where exists (
     return {"changesets": cs}
 
 
-@routes.get("/cupboard/run/{run_id}/", name="cupboard-run-redirect")
+@routes.get("/cupboard/run/{run_id}", name="cupboard-run-redirect")
 async def handle_run_redirect(request):
     run_id = request.match_info["run_id"]
 
@@ -592,7 +592,7 @@ async def handle_campaign_list(request):
     return {"campaigns": request.app["config"].campaign}
 
 
-@routes.get("/cupboard/campaign/{campaign}/", name="cupboard-campaign")
+@routes.get("/cupboard/campaign/{campaign}", name="cupboard-campaign")
 @html_template("cupboard/campaign.html", headers={"Vary": "Cookie"})
 async def handle_campaign(request):
     name = request.match_info["campaign"]

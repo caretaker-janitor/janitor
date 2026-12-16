@@ -938,8 +938,8 @@ async def test_schedule_form_without_javascript_goes_back(aiohttp_client, db):
     assert locations == {
         "/mycampaign/c/foo/schedule": ["/cupboard/c/foo/r1/"]
         + ["/mycampaign/c/foo/"] * 3,
-        "/run/r1/reschedule": ["/cupboard/c/foo/r1/"] + ["/cupboard/run/r1/"] * 3,
-        "/run/r1/schedule-control": ["/cupboard/c/foo/r1/"] + ["/cupboard/run/r1/"] * 3,
+        "/run/r1/reschedule": ["/cupboard/c/foo/r1/"] + ["/cupboard/run/r1"] * 3,
+        "/run/r1/schedule-control": ["/cupboard/c/foo/r1/"] + ["/cupboard/run/r1"] * 3,
     }
     assert [(path, body["refresh"]) for path, body in received] == (
         [("/schedule", True)] * 4

@@ -343,7 +343,7 @@ async def handle_done_proposals(request):
 
 
 async def handle_generic_codebase_query_redirect(request):
-    # Bare /{campaign}/c?codebase=X has no route
+    # Bare /{campaign}/c/?codebase=X has no route
     # of its own - the real page lives at /{campaign}/c/{codebase}/. Anyone
     # typing or bookmarking the query-string form should land on the real
     # page rather than a 404.
@@ -652,7 +652,7 @@ async def create_app(
         name="generic-candidates",
     )
     app.router.add_get(
-        "/{campaign:" + CAMPAIGN_REGEX + "}/c",
+        "/{campaign:" + CAMPAIGN_REGEX + "}/c/",
         handle_generic_codebase_query_redirect,
         name="generic-codebase-query-redirect",
     )

@@ -66,7 +66,7 @@ may succeed.
 
 `/cupboard/result-codes/` shows runs by result code, and each code links
 to a list of its runs. Candidates without a run so far count as
-`never-processed`. `/cupboard/failure-stages/` shows failed runs by
+`never-processed`. `/cupboard/failure-stages` shows failed runs by
 stage. Both count the latest run of each current candidate. Tick "Include
 historical" to add codebases that are no longer candidates, and "Include
 transient" for transient failures.
