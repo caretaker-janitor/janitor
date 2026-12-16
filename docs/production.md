@@ -86,6 +86,8 @@ $ brz gitea-login https://gitea.example.com/
 $ brz launchpad-login janitor-bot
 ```
 
+`brz gitea-login` also works for Forgejo instances.
+
 ## Web UI login
 
 The web UI supports OAuth2 login, configured via `oauth2_provider` in
@@ -165,7 +167,8 @@ Set the URL to `$WEBHOOK_URL` and tick "Push events".
 
 Gitea: in the repository's Settings, open Webhooks, choose Add Webhook and
 then Gitea. Set the Target URL to `$WEBHOOK_URL` and pick "Push Events" under
-Trigger On.
+Trigger On. For Forgejo, choose Forgejo instead of Gitea. The other steps are
+the same.
 
 `janitor.site.webhook` adds the webhook to every codebase's repository on
 GitHub or GitLab at once:
