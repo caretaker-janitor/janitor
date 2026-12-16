@@ -75,7 +75,7 @@ def needs_review_url(campaigns, *, publishable_only, required_only):
 
 
 async def generate_review(
-    conn,
+    db,
     request,
     client,
     differ_url,
@@ -93,15 +93,18 @@ async def generate_review(
     else:
         reviewer = None
 
+    # The evaluate page below is fetched over HTTP, usually from this site,
+    # and takes a connection of its own, so do not hold one across it.
     with span.new_child("sql:needs-review"):
-        entries = await iter_needs_review(
-            conn,
-            limit=limit,
-            campaigns=campaigns,
-            publishable_only=publishable_only,
-            required_only=required_only,
-            reviewer=reviewer,
-        )
+        async with db.acquire() as conn:
+            entries = await iter_needs_review(
+                conn,
+                limit=limit,
+                campaigns=campaigns,
+                publishable_only=publishable_only,
+                required_only=required_only,
+                reviewer=reviewer,
+            )
     if not entries:
         return await render_template_for_request(
             "cupboard/review-done.html",
