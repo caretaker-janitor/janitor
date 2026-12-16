@@ -1039,6 +1039,11 @@ pub async fn process_single_item(
         })?
     };
 
+    // Declared after the TempDir, so the path is forgotten before the
+    // directory is removed.
+    state.write().unwrap().output_directory = Some(output_directory.path().to_path_buf());
+    let _output_directory_guard = OutputDirectoryGuard(state.clone());
+
     let assignment_ = assignment.clone();
 
     let output_directory_ = output_directory.path().to_path_buf();
@@ -1171,6 +1176,18 @@ fn sort_cache_push_error(result: Result<(), BrzError>) -> Option<backoff::Error<
         // e.g. a TLS failure
         Err(e @ BrzError::Socket(..)) => Some(backoff::Error::permanent(e)),
         Err(e) => panic!("Unexpected error pushing to cache: {}", e),
+    }
+}
+
+/// Forgets the output directory of the current run when dropped.
+struct OutputDirectoryGuard(std::sync::Arc<std::sync::RwLock<AppState>>);
+
+impl Drop for OutputDirectoryGuard {
+    fn drop(&mut self) {
+        self.0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .output_directory = None;
     }
 }
 
@@ -1605,6 +1622,143 @@ check:
         assert_eq!(metadata.branches, vec![]);
         assert_eq!(metadata.tags, vec![]);
         std::mem::drop(env);
+    }
+
+    /// Runs one item against a mock runner and reads the worker's `/logs`
+    /// while the runner handles `/finish`, once with a successful upload
+    /// and once with a failed one.
+    #[serial]
+    #[tokio::test]
+    async fn test_process_single_item() {
+        use axum::{
+            body::Body,
+            http::{Request, StatusCode},
+            response::IntoResponse,
+            routing::post,
+            Json, Router,
+        };
+        use janitor_types::api::runner::FinishResponse;
+        use std::sync::{Arc, Mutex, RwLock};
+        use tower::ServiceExt;
+
+        let get = |state: Arc<RwLock<AppState>>, uri: &'static str| async move {
+            let request = Request::builder()
+                .uri(uri)
+                .header("Accept", "application/json")
+                .body(Body::empty())
+                .unwrap();
+            let response = crate::web::app(state).oneshot(request).await.unwrap();
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (status, String::from_utf8(body.to_vec()).unwrap())
+        };
+        for finish_status in [StatusCode::OK, StatusCode::NOT_FOUND] {
+            let assignment = Assignment {
+                id: RunId::new("test-run").unwrap(),
+                queue_id: 1,
+                campaign: Campaign::new("mycampaign").unwrap(),
+                codebase: CodebaseName::new("mycodebase").unwrap(),
+                force_build: false,
+                branch: janitor_types::api::worker::Branch {
+                    cached_url: None,
+                    vcs_type: VcsType::Git,
+                    url: None,
+                    subpath: PathBuf::new(),
+                    additional_colocated_branches: None,
+                    default_empty: true,
+                },
+                resume: None,
+                target_repository: TargetRepository {
+                    url: "https://example.com/".parse().unwrap(),
+                },
+                skip_setup_validation: false,
+                codemod: Codemod {
+                    command: "true".to_string(),
+                    environment: HashMap::new(),
+                },
+                env: HashMap::new(),
+                build: Build {
+                    config: serde_json::Value::Null,
+                    environment: HashMap::new(),
+                    target: "unsupported".to_string(),
+                },
+            };
+            let state = Arc::new(RwLock::new(AppState::default()));
+            let seen = Arc::new(Mutex::new(None));
+            let runner = Router::new()
+                .route(
+                    "/active-runs",
+                    post(move || {
+                        let assignment = assignment.clone();
+                        async move { (StatusCode::CREATED, Json(assignment)) }
+                    }),
+                )
+                .route(
+                    "/active-runs/{run_id}/finish",
+                    post({
+                        let state = state.clone();
+                        let seen = seen.clone();
+                        move |_body: axum::body::Bytes| async move {
+                            let logs = get(state.clone(), "/logs").await;
+                            let worker_log = get(state.clone(), "/logs/worker.log").await.0;
+                            *seen.lock().unwrap() = Some((logs, worker_log));
+                            if !finish_status.is_success() {
+                                return finish_status.into_response();
+                            }
+                            Json(FinishResponse {
+                                id: RunId::new("test-run").unwrap(),
+                                filenames: vec![],
+                                logs: vec![],
+                                artifacts: Some(vec![]),
+                                result: serde_json::Value::Object(Default::default()),
+                            })
+                            .into_response()
+                        }
+                    }),
+                );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let runner_url = format!("http://{}/", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, runner).await.unwrap() });
+            let client = client::Client::new(
+                runner_url.parse().unwrap(),
+                client::Credentials::None,
+                "test",
+            )
+            .unwrap();
+
+            let output_base = tempfile::tempdir().unwrap();
+            let result = process_single_item(
+                &client,
+                None,
+                "node",
+                None,
+                None,
+                None,
+                false,
+                Some(output_base.path()),
+                state.clone(),
+            )
+            .await;
+            let upload_error = match result {
+                Ok(()) => None,
+                Err(SingleItemError::ResultUploadFailure(e)) => Some(e),
+                Err(SingleItemError::AssignmentFailure(e)) => panic!("assignment failed: {}", e),
+                Err(SingleItemError::WorkerPanicked(e)) => panic!("worker panicked: {}", e),
+                Err(SingleItemError::EmptyQueue) => panic!("empty queue"),
+            };
+            assert_eq!(upload_error.is_none(), finish_status.is_success());
+
+            let ((logs_status, logs), worker_log_status) =
+                seen.lock().unwrap().take().expect("/finish was called");
+            assert_eq!(logs_status, StatusCode::OK, "{}", logs);
+            let logs: Vec<String> = serde_json::from_str(&logs).unwrap();
+            assert!(logs.contains(&"worker.log".to_string()), "{:?}", logs);
+            assert_eq!(worker_log_status, StatusCode::OK);
+            assert_eq!(get(state.clone(), "/logs").await.0, StatusCode::NOT_FOUND);
+            assert_eq!(std::fs::read_dir(output_base.path()).unwrap().count(), 0);
+        }
     }
 
     /*
