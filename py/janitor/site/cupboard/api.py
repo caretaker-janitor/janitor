@@ -55,7 +55,10 @@ class MassRescheduleSchema(Schema):
     include_transient = fields.Str(metadata={"description": "'on' to include"})
     campaign = fields.Str()
     description_re = fields.Str(metadata={"description": "regex for description"})
-    min_age = fields.Int(metadata={"description": "minimum age in days"})
+    min_age = fields.Int(
+        validate=validate.Range(min=0, max=36500),
+        metadata={"description": "minimum age in days"},
+    )
     rejected = fields.Raw(metadata={"description": "if present, only rejected runs"})
     offset = fields.Int(metadata={"description": "offset from top of queue"})
     refresh = fields.Raw(metadata={"description": "if present, start from scratch"})

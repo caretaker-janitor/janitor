@@ -431,6 +431,13 @@ async def test_merge_proposal_change_forwards_publisher_error(aiohttp_client, db
     assert await resp.json() == {"reason": "No such merge proposal"}
     assert seen == [{"url": "https://example.com/merge/1", "status": "closed"}]
 
+    resp = await client.post(
+        "/merge-proposal", data={"url": "https://example.com/merge/1"}
+    )
+    assert resp.status == 422
+    assert await resp.json() == {"status": ["Missing data for required field."]}
+    assert len(seen) == 1
+
 
 async def test_runner_kill_forwards_runner_error(aiohttp_client, db):
     runner_app = web.Application()

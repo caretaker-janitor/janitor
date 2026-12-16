@@ -312,7 +312,11 @@ class MergeProposalSchema(Schema):
 
 
 class MergeProposalChangeSchema(Schema):
-    url = fields.Url(required=True, metadata={"description": "merge proposal URL"})
+    url = fields.Url(
+        required=True,
+        require_tld=False,
+        metadata={"description": "merge proposal URL"},
+    )
     status = fields.Str(required=True, metadata={"description": "new status"})
 
 
@@ -358,17 +362,17 @@ async def handle_merge_proposal_list(request):
 )
 @form_schema(MergeProposalChangeSchema())
 @routes.post("/merge-proposal", name="merge-proposal")
-async def handle_merge_proposal_change(request):
+@use_kwargs(MergeProposalChangeSchema(), locations=("form",))
+async def handle_merge_proposal_change(request, url, status):
     check_admin(request)
-    post = await request.post()
 
-    url = URL(request.app["publisher_url"]) / "merge-proposal"
+    backend_url = URL(request.app["publisher_url"]) / "merge-proposal"
     return await request_backend(
         request,
         "POST",
-        url,
+        backend_url,
         "publisher",
-        data={"url": post["url"], "status": post["status"]},
+        data={"url": url, "status": status},
     )
 
 

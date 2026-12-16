@@ -839,6 +839,27 @@ async def test_workers_delete_unknown(aiohttp_client, db):
     assert resp.status == 404
 
 
+async def test_mass_reschedule(aiohttp_client, db):
+    client = await create_api_client(
+        aiohttp_client, db, user=ADMIN_USER, runner_url="http://runner.invalid/"
+    )
+    resp = await client.post(
+        "/mass-reschedule", data={"result_code": "success", "min_age": "5"}
+    )
+    assert resp.status == 200
+    assert await resp.json() == []
+
+    resp = await client.post(
+        "/mass-reschedule", data={"result_code": "success", "min_age": "1000000000"}
+    )
+    assert resp.status == 422
+    assert await resp.json() == {
+        "min_age": [
+            "Must be greater than or equal to 0 and less than or equal to 36500."
+        ]
+    }
+
+
 async def test_history_page_query(aiohttp_client, db):
     client = await create_client(aiohttp_client, db)
     async with db.acquire() as conn:
