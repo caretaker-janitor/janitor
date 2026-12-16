@@ -16,9 +16,14 @@
 
 from typing import Optional
 
+import asyncpg
 from yarl import URL
 
 from .schedule import do_schedule
+
+
+class RunNotFound(Exception):
+    """The run to review does not exist."""
 
 
 async def store_review(
@@ -32,12 +37,13 @@ async def store_review(
     is_qa_reviewer: bool,
 ):
     async with conn.transaction():
+        run = await conn.fetchrow(
+            "SELECT campaign, codebase FROM run WHERE id = $1", run_id
+        )
+        if run is None:
+            raise RunNotFound(run_id)
         if verdict == "reschedule":
             verdict = "rejected"
-
-            run = await conn.fetchrow(
-                "SELECT campaign, codebase FROM run WHERE id = $1", run_id
-            )
             await do_schedule(
                 conn,
                 campaign=run["campaign"],
@@ -54,13 +60,18 @@ async def store_review(
                 raise_for_status=True,
             ):
                 pass
-        await conn.execute(
-            "INSERT INTO review (run_id, comment, reviewer, verdict) VALUES "
-            " ($1, $2, $3, $4) ON CONFLICT (run_id, reviewer) "
-            "DO UPDATE SET verdict = EXCLUDED.verdict, comment = EXCLUDED.comment, "
-            "reviewed_at = NOW()",
-            run_id,
-            comment,
-            reviewer,
-            verdict,
-        )
+        try:
+            await conn.execute(
+                "INSERT INTO review (run_id, comment, reviewer, verdict) VALUES "
+                " ($1, $2, $3, $4) ON CONFLICT (run_id, reviewer) "
+                "DO UPDATE SET verdict = EXCLUDED.verdict, comment = EXCLUDED.comment, "
+                "reviewed_at = NOW()",
+                run_id,
+                comment,
+                reviewer,
+                verdict,
+            )
+        except asyncpg.ForeignKeyViolationError as e:
+            if e.constraint_name != "review_run_id_fkey":
+                raise
+            raise RunNotFound(run_id) from e

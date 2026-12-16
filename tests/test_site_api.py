@@ -495,6 +495,9 @@ async def test_review_without_oauth2_provider_is_not_qa_review(aiohttp_client, d
         assert await resp.json() == {
             "verdict": ["Must be one of: approved, rejected, abstained, reschedule."]
         }
+    resp = await client.post("/run/missing-run", data={"verdict": "reschedule"})
+    assert resp.status == 404
+    assert await resp.text() == "no run missing-run"
     async with db.acquire() as conn:
         rows = await conn.fetch("SELECT run_id, reviewer, verdict FROM review")
     assert [tuple(row) for row in rows] == [("r1", "alice@example.com", "approved")]

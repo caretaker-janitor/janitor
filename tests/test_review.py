@@ -221,6 +221,13 @@ async def test_review_post_publishable_only_unchecked(aiohttp_client, db):
     assert resp.status == 200
     assert shown_run(await resp.text()) == ["somerun"]
 
+    resp = await client.post("/cupboard/review", data={"verdict": "Approve"})
+    assert resp.status == 400
+    resp = await client.post(
+        "/cupboard/review", data={"run_id": "missing-run", "verdict": "Approve"}
+    )
+    assert resp.status == 404
+
     resp = await client.post(
         "/cupboard/review", data={"run_id": "somerun", "verdict": "Bogus"}
     )
