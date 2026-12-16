@@ -132,6 +132,9 @@ of the queue entry the upload added:
 }
 ```
 
+The runner and the publisher describe their API at `/openapi.json` on the
+same ports.
+
 ## Follow the queue
 
 The site's public port (its `--public-port`, 8090 by default) lists the
