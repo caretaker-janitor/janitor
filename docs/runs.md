@@ -71,6 +71,10 @@ stage. Both count the latest run of each current candidate. Tick "Include
 historical" to add codebases that are no longer candidates, and "Include
 transient" for transient failures.
 
+`/cupboard/c/<codebase>/` lists the runs of one codebase, newest first,
+with how long each took, and a chart above the list shows those durations
+over time.
+
 ## Review and publishing
 
 The publisher publishes a successful run once its publish status is
