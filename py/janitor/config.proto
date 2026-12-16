@@ -3,27 +3,39 @@ syntax = "proto2";
 package janitor;
 
 message Distribution {
+  // Name of the distribution, e.g. "unstable".
   optional string name = 1;
 
+  // Mirror to fetch the distribution's packages from.
   optional string archive_mirror_uri = 2;
 
+  // Path of the keyring for archive_mirror_uri.
   optional string signed_by = 11;
 
   // Chroot name to use in sbuild
   optional string chroot = 5;
 
+  // Other names for the schroot that create-sbuild-chroot-schroot.py makes.
   repeated string chroot_alias = 12;
 
+  // Archive components to use, e.g. "main".
   repeated string component = 4;
 
+  // Lintian profile to check builds with, e.g. "debian".
   optional string lintian_profile = 6;
 
+  // Lintian tags to suppress.
   repeated string lintian_suppress_tag = 8;
 
+  // Command to build packages with, e.g. "sbuild -Asv".
   optional string build_command = 7;
 
+  // Vendor of the distribution, e.g. "debian". Defaults to the vendor
+  // of the host the runner runs on.
   optional string vendor = 9;
 
+  // Other suites of archive_mirror_uri that create-sbuild-chroot-schroot.py
+  // adds to the chroot.
   repeated string extra = 10;
 }
 
@@ -67,6 +79,7 @@ message Config {
   // User agent string
   optional string user_agent = 18;
 
+  // Bug trackers that the cupboard's run pages offer to file a bug in.
   repeated BugTracker bugtracker = 17;
 
   repeated AptRepository apt_repository = 19;
@@ -76,10 +89,15 @@ message Config {
 }
 
 message MergeProposalConfig {
+   // Runs with a value below this are not proposed automatically, and an
+   // open merge proposal is closed when the value of its run drops below
+   // this.
    optional int32 value_threshold = 1;
 
+   // Template for the commit message of merge proposals.
    optional string commit_message = 2;
 
+   // Template for the title of merge proposals.
    optional string title = 3;
 
    repeated string label = 4;
@@ -97,8 +115,12 @@ message Campaign {
   // Force building even if the command did not make any changes.
   optional bool force_build = 6 [default=false];
 
+  // Do not check that the branch is up to date with the distribution's
+  // apt repository before running the command.
   optional bool skip_setup_validation = 10 [default=false];
 
+  // Run on codebases that have no branch URL, starting from an empty
+  // branch.
   optional bool default_empty = 11 [default=false];
 
   oneof build {
@@ -106,6 +128,8 @@ message Campaign {
     GenericBuild generic_build = 4;
   }
 
+  // Bug trackers that the cupboard's pages of this campaign's runs also
+  // offer to file a bug in.
   repeated BugTracker bugtracker = 8;
 
   // Default command, can be overridden on a per-package basis
@@ -113,6 +137,7 @@ message Campaign {
 }
 
 message GenericBuild {
+  // Chroot to build in.
   optional string chroot = 1;
 }
 
@@ -120,6 +145,7 @@ message DebianBuild {
   // Extra distributions to pull in packages from when building
   repeated string extra_build_distribution = 1;
 
+  // Distribution whose mirror, chroot and build settings to use.
   optional string base_distribution = 3;
 
   // Optional chroot, if different from that of base_distribution
@@ -131,6 +157,7 @@ message DebianBuild {
   // Suffix to add to version in changelog on build.
   optional string build_suffix = 7;
 
+  // Overrides the distribution's build_command.
   optional string build_command = 8;
 };
 
