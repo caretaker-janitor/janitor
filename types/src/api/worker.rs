@@ -286,6 +286,8 @@ pub struct Assignment {
 #[derive(serde::Deserialize, serde::Serialize, Default)]
 pub struct GenericBuildConfig {
     pub chroot: Option<String>,
+    #[serde(rename = "build-command")]
+    pub build_command: Option<String>,
     pub dep_server_url: Option<url::Url>,
 }
 

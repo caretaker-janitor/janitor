@@ -253,7 +253,10 @@ campaign, update the chroots as [sbuild chroots](#sbuild-chroots) shows.
 
 For code that is not a Debian package, use `generic_build {}` in place of
 `debian_build`. The worker then finds the code's build system, such as a
-`Makefile`, builds the code and runs its tests.
+`Makefile`, builds the code and runs its tests. To build in some other
+way, such as in a fresh container for each run, set `build_command` in
+`generic_build`, and the worker runs that command in the code's
+directory instead.
 
 The services read `janitor.conf` when they start, so restart them after
 adding a campaign.

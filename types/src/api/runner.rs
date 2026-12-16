@@ -1049,6 +1049,13 @@ pub struct GenericBuildAssignment {
     /// Chroot to build in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chroot: Option<String>,
+    /// Build command; only sent when the campaign defines one.
+    #[serde(
+        rename = "build-command",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub build_command: Option<String>,
     /// URL of the dependency server.
     pub dep_server_url: Option<String>,
 }

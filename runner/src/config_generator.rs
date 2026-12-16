@@ -137,6 +137,8 @@ impl ConfigGenerator for GenericConfigGenerator {
     ) -> Result<BuildAssignmentConfig, Error> {
         Ok(BuildAssignmentConfig::Generic(GenericBuildAssignment {
             chroot: non_empty(&campaign_config.generic_build().chroot).map(str::to_string),
+            build_command: non_empty(&campaign_config.generic_build().build_command)
+                .map(str::to_string),
             dep_server_url: self.dep_server_url.clone(),
         }))
     }

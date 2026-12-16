@@ -114,6 +114,11 @@ message Campaign {
 
 message GenericBuild {
   optional string chroot = 1;
+
+  // Command to build and test with, run on the worker in the code's
+  // directory. Without it, ognibuild detects the build system, builds and
+  // runs the tests.
+  optional string build_command = 2;
 }
 
 message DebianBuild {

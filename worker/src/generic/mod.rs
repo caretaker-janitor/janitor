@@ -105,6 +105,43 @@ pub fn generic_make_changes(
     }
 }
 
+/// The failure for an error that ognibuild found in a command's output.
+fn analyzed_failure(error: AnalyzedError, stage: &str) -> WorkerFailure {
+    match error {
+        AnalyzedError::MissingCommandError { command } => WorkerFailure::new(
+            "missing-command",
+            format!("Missing command: {}", command),
+            [stage],
+        ),
+        AnalyzedError::Unidentified {
+            retcode,
+            lines,
+            secondary,
+        } => WorkerFailure::new(
+            "unidentified-error",
+            if let Some(secondary) = secondary {
+                format!("Unidentified error: {}", secondary.lines().join("\n"))
+            } else {
+                format!("Unidentified error: {}", lines.join("\n"))
+            },
+            [stage],
+        )
+        .with_details(serde_json::json!({
+            "retcode": retcode,
+        })),
+        AnalyzedError::Detailed { retcode, error } => {
+            WorkerFailure::new(error.kind().to_string(), error.to_string(), [stage]).with_details(
+                serde_json::json!({
+                    "retcode": retcode,
+                }),
+            )
+        }
+        AnalyzedError::IoError(e) => {
+            WorkerFailure::new("io-error", format!("IO error: {}", e), [stage])
+        }
+    }
+}
+
 /// Details of a successful generic build.
 #[derive(Debug, serde::Serialize, PartialEq, Eq)]
 pub struct GenericBuildResult {}
@@ -121,6 +158,7 @@ pub fn build_from_config(
         subpath,
         output_directory,
         config.chroot.as_deref(),
+        config.build_command.as_deref(),
         config.dep_server_url.as_ref(),
     )
 }
@@ -130,9 +168,32 @@ fn build(
     subpath: &Path,
     output_directory: &Path,
     schroot: Option<&str>,
+    build_command: Option<&str>,
     dep_server_url: Option<&url::Url>,
 ) -> Result<GenericBuildResult, WorkerFailure> {
+    use breezyshim::tree::WorkingTree;
     use ognibuild::session::Session;
+    if let Some(build_command) = build_command {
+        // Like Debian's build_command, this runs on the worker itself, in
+        // the code's directory.
+        log::info!("Running build command {:?}", build_command);
+        let session = ognibuild::session::plain::PlainSession::new();
+        let cwd = local_tree
+            .abspath(subpath)
+            .map_err(|e| WorkerFailure::new("io-error", format!("IO error: {}", e), ["build"]))?;
+        let mut log_manager = ognibuild::logs::DirectoryLogManager::new(
+            output_directory.join(ognibuild::debian::build::BUILD_LOG_FILENAME),
+            ognibuild::logs::LogMode::Redirect,
+        );
+        return ognibuild::logs::wrap(&mut log_manager, || {
+            session
+                .command(vec!["sh", "-c", build_command])
+                .cwd(&cwd)
+                .run_detecting_problems()
+        })
+        .map(|_| GenericBuildResult {})
+        .map_err(|e| analyzed_failure(e, "build"));
+    }
     #[cfg(target_os = "linux")]
     let mut session: Box<dyn Session> = if let Some(schroot) = schroot {
         log::info!("Using schroot {:?}", schroot);
@@ -167,6 +228,7 @@ fn build(
             ["setup"],
         ));
     };
+
     let installer = ognibuild::installer::auto_installer(session.as_ref(), scope, dep_server_url);
     let fixers = [Box::new(ognibuild::fixers::InstallFixer::new(
         installer.as_ref(),
@@ -204,39 +266,7 @@ fn build(
         &mut log_manager,
     ) {
         Ok(_) => {}
-        Err(BsError::Error(AnalyzedError::MissingCommandError { command })) => {
-            return Err(WorkerFailure::new(
-                "missing-command",
-                format!("Missing command: {}", command),
-                ["build"],
-            ));
-        }
-        Err(BsError::Error(AnalyzedError::Unidentified {
-            retcode,
-            lines,
-            secondary,
-        })) => {
-            return Err(WorkerFailure::new(
-                "unidentified-error",
-                if let Some(secondary) = secondary {
-                    format!("Unidentified error: {}", secondary.lines().join("\n"))
-                } else {
-                    format!("Unidentified error: {}", lines.join("\n"))
-                },
-                ["build"],
-            )
-            .with_details(serde_json::json!({
-                "retcode": retcode,
-            })));
-        }
-        Err(BsError::Error(AnalyzedError::Detailed { retcode, error })) => {
-            return Err(
-                WorkerFailure::new(error.kind().to_string(), error.to_string(), ["build"])
-                    .with_details(serde_json::json!({
-                        "retcode": retcode,
-                    })),
-            );
-        }
+        Err(BsError::Error(e)) => return Err(analyzed_failure(e, "build")),
         Err(BsError::NoBuildSystemDetected) => {
             return Err(WorkerFailure::new(
                 "no-build-system-detected",
@@ -266,7 +296,7 @@ fn build(
                 "suggestion": "This build system may need additional implementation in ognibuild"
             })));
         }
-        Err(BsError::Error(AnalyzedError::IoError(e))) | Err(BsError::IoError(e)) => {
+        Err(BsError::IoError(e)) => {
             return Err(WorkerFailure::new(
                 "io-error",
                 format!("IO error: {}", e),
@@ -302,39 +332,7 @@ fn build(
         &mut log_manager,
     ) {
         Ok(_) => {}
-        Err(BsError::Error(AnalyzedError::MissingCommandError { command })) => {
-            return Err(WorkerFailure::new(
-                "missing-command",
-                format!("Missing command: {}", command),
-                ["test"],
-            ));
-        }
-        Err(BsError::Error(AnalyzedError::Unidentified {
-            retcode,
-            lines,
-            secondary,
-        })) => {
-            return Err(WorkerFailure::new(
-                "unidentified-error",
-                if let Some(secondary) = secondary {
-                    format!("Unidentified error: {}", secondary.lines().join("\n"))
-                } else {
-                    format!("Unidentified error: {}", lines.join("\n"))
-                },
-                ["test"],
-            )
-            .with_details(serde_json::json!({
-                "retcode": retcode,
-            })));
-        }
-        Err(BsError::Error(AnalyzedError::Detailed { retcode, error })) => {
-            return Err(
-                WorkerFailure::new(error.kind().to_string(), error.to_string(), ["test"])
-                    .with_details(serde_json::json!({
-                        "retcode": retcode,
-                    })),
-            );
-        }
+        Err(BsError::Error(e)) => return Err(analyzed_failure(e, "test")),
         Err(BsError::NoBuildSystemDetected) => {
             return Err(WorkerFailure::new(
                 "no-build-system-detected",
@@ -357,7 +355,7 @@ fn build(
             // For tests, we don't fail the entire build if tests aren't implemented
             // This is different from build actions which are essential
         }
-        Err(BsError::Error(AnalyzedError::IoError(e))) | Err(BsError::IoError(e)) => {
+        Err(BsError::IoError(e)) => {
             return Err(WorkerFailure::new(
                 "io-error",
                 format!("IO error: {}", e),
@@ -429,5 +427,34 @@ impl crate::Target for GenericTarget {
             resume_metadata,
         )
         .map(|x| Box::new(x) as Box<dyn silver_platter::CodemodResult>)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[serial_test::serial]
+    fn test_build_command() {
+        let env = breezyshim::testing::TestEnv::new();
+        let wt = breezyshim::controldir::create_standalone_workingtree(
+            &env.working_dir.join("main"),
+            &breezyshim::controldir::FORMAT_REGISTRY
+                .make_controldir("git")
+                .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(env.working_dir.join("main/hello"), "hi\n").unwrap();
+        let output = env.working_dir.join("output");
+        std::fs::create_dir(&output).unwrap();
+
+        build(&wt, Path::new(""), &output, None, Some("cat hello"), None).unwrap();
+        let log = output.join(ognibuild::debian::build::BUILD_LOG_FILENAME);
+        assert_eq!(std::fs::read_to_string(log).unwrap(), "hi\n");
+
+        let failure = build(&wt, Path::new(""), &output, None, Some("exit 3"), None).unwrap_err();
+        assert_eq!(failure.code, "unidentified-error");
+        assert_eq!(failure.stage, vec!["build".to_string()]);
     }
 }
