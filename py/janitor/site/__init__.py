@@ -260,7 +260,7 @@ async def read_run_log(request: web.Request, run_id: str, filename: str) -> byte
     url = URL(request.app["runner_url"]) / "log" / run_id / filename
     try:
         async with request.app["http_client_session"].get(url) as resp:
-            if resp.status == 404:
+            if resp.status in (400, 404):
                 raise web.HTTPNotFound(text=f"No log file {filename} for run {run_id}")
             if resp.status != 200:
                 logging.warning(

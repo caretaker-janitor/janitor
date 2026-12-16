@@ -80,6 +80,8 @@ async def test_handle_queue_forwards_limit(aiohttp_client, db):
     runner_app = web.Application()
 
     async def _handle_queue(request):
+        if request.query.get("limit") == "-1":
+            return web.Response(status=400, text="bad limit")
         seen_query.update(request.query)
         return web.json_response([{"queue_id": 1, "codebase": "foo"}])
 
@@ -95,6 +97,9 @@ async def test_handle_queue_forwards_limit(aiohttp_client, db):
     body = await resp.json()
     assert body == [{"queue_id": 1, "codebase": "foo"}]
     assert seen_query == {"limit": "5"}
+
+    resp = await client.get("/queue?limit=-1")
+    assert (resp.status, await resp.text()) == (400, "bad limit")
 
 
 async def test_handle_queue_without_limit(aiohttp_client, db):
@@ -502,6 +507,8 @@ async def test_review_without_oauth2_provider_is_not_qa_review(aiohttp_client, d
 
 async def test_run(aiohttp_client, db):
     async def handle_run(request):
+        if "." in request.match_info["run_id"]:
+            return web.Response(status=400)
         if request.match_info["run_id"] != "r1":
             return web.json_response({"reason": "no such run: r2"}, status=404)
         return web.json_response(
@@ -542,15 +549,21 @@ async def test_run(aiohttp_client, db):
     }
     resp = await client.get("/run/r2")
     assert resp.status == 404
+    resp = await client.get("/run/r.5")
+    assert (resp.status, await resp.text()) == (404, "No such run: r.5")
 
 
 async def test_run_logs(aiohttp_client, db):
     async def handle_log_index(request):
+        if "." in request.match_info["run_id"]:
+            return web.Response(status=400)
         if request.match_info["run_id"] != "r1":
             raise web.HTTPNotFound()
         return web.json_response(["build.log", "worker.log"])
 
     async def handle_log(request):
+        if "." in request.match_info["run_id"]:
+            return web.Response(status=400)
         key = (request.match_info["run_id"], request.match_info["filename"])
         responses = {
             ("r1", "worker.log"): web.Response(text="Opening branch\n"),
@@ -574,6 +587,8 @@ async def test_run_logs(aiohttp_client, db):
         "/run/r1/logs/x.log",
         "/run/r2/logs",
         "/run/r2/logs/worker.log",
+        "/run/r.5/logs",
+        "/run/r.5/logs/worker.log",
     ]:
         resp = await client.get(path)
         got.append((path, resp.status, resp.content_type, await resp.text()))
@@ -594,6 +609,13 @@ async def test_run_logs(aiohttp_client, db):
             "text/plain",
             "No log file worker.log for run r2",
         ),
+        ("/run/r.5/logs", 404, "text/plain", "No such run: r.5"),
+        (
+            "/run/r.5/logs/worker.log",
+            404,
+            "text/plain",
+            "No log file worker.log for run r.5",
+        ),
     ]
 
 
@@ -609,6 +631,8 @@ async def test_run_diff(aiohttp_client, db):
 
     async def handle_run(request):
         run_id = request.match_info["run_id"]
+        if "." in run_id:
+            return web.Response(status=400)
         if run_id not in runs:
             raise web.HTTPNotFound()
         return web.json_response(runs[run_id])
@@ -627,6 +651,7 @@ async def test_run_diff(aiohttp_client, db):
         "/run/r2/diff",
         "/run/r2/diff?role=other",
         "/run/r3/diff",
+        "/run/r.5/diff",
     ]:
         resp = await client.get(path)
         got.append((path, resp.status, await resp.text()))
@@ -636,6 +661,7 @@ async def test_run_diff(aiohttp_client, db):
         ("/run/r2/diff", 404, "Not in a VCS"),
         ("/run/r2/diff?role=other", 404, "no other branch for run r2"),
         ("/run/r3/diff", 200, "Branch deleted"),
+        ("/run/r.5/diff", 404, "no run r.5"),
     ]
 
 
