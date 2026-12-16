@@ -1495,6 +1495,28 @@ db_test! {
 }
 
 db_test! {
+    async fn test_admin_upload_pack_streams_the_pack(test_db: TestDatabase) {
+        seed_codebase(test_db.pool(), "streamed").await;
+        let tmp = TempDir::new().unwrap();
+        let repo = git2::Repository::init_bare(tmp.path().join("streamed")).unwrap();
+        let lines: String = (0..5000).map(|i| format!("line {}\n", i)).collect();
+        let commit = commit_files(&repo, &[("big.txt", &lines)], "big", &[]);
+        repo.reference("refs/heads/main", commit, true, "test").unwrap();
+        let app = web::create_admin_app(build_state(&tmp, &test_db, AppRole::Admin).await, 0);
+
+        let want = format!("want {} side-band-64k\n", commit);
+        let req = Request::post("/streamed/git-upload-pack")
+            .header("Content-Type", "application/x-git-upload-pack-request")
+            .body(Body::from(format!("{:04x}{}00000009done\n", want.len() + 4, want)))
+            .unwrap();
+        let mut stream = call(&app, req).await.into_body().into_data_stream();
+        let first = futures_util::StreamExt::next(&mut stream).await.unwrap().unwrap();
+        let rest = to_bytes(Body::from_stream(stream), usize::MAX).await.unwrap();
+        assert!(!rest.is_empty(), "the answer came in one piece of {} bytes", first.len());
+    }
+}
+
+db_test! {
     async fn test_public_receive_pack_denied_without_auth(test_db: TestDatabase) {
         // On the public app an unauthenticated receive-pack advertisement
         // request must be challenged with 401 (not silently allowed and
