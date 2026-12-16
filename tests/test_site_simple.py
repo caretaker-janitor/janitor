@@ -959,12 +959,13 @@ async def _keys_client(
     database_location,
     publisher_keys=None,
     archiver_keys=None,
+    ssh_keys=(),
 ):
     """A site client whose publisher and archiver report the given keys."""
 
     async def handle_credentials(request):
         return web.json_response(
-            {"ssh_keys": [], "pgp_keys": publisher_keys, "hosting": []}
+            {"ssh_keys": list(ssh_keys), "pgp_keys": publisher_keys, "hosting": []}
         )
 
     async def handle_pgp_keys(request):
@@ -1054,6 +1055,8 @@ async def test_keyring_routes_without_keys_return_404(
     assert (resp.status, await resp.text()) == (404, "The publisher has no PGP keys.")
     resp = await client.get("/archive-keyring.gpg")
     assert (resp.status, await resp.text()) == (404, "The archiver has no PGP keys.")
+    resp = await client.get("/ssh_keys")
+    assert (resp.status, await resp.text()) == (404, "The publisher has no SSH keys.")
 
 
 async def test_pgp_keys_does_not_serve_other_keys_of_the_keyring(
@@ -1076,15 +1079,60 @@ async def test_pgp_keys_does_not_serve_other_keys_of_the_keyring(
     )
 
 
+# A real throwaway ed25519 public key, generated for these tests only.
+SSH_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMP3O2kl5ASx9ECS173jrUjnJtNfzA3/J9U3GA6/3m6s janitor-test@example.invalid"
+
+
+def _key_sections(html):
+    """Links and first paragraph of the key sections of the credentials page."""
+    soup = BeautifulSoup(html, "html.parser")
+    sections = {}
+    for name in ["pgp", "ssh"]:
+        section = soup.find(id=name)
+        sections[name] = (
+            [a["href"] for a in section.find_all("a")],
+            section.p.get_text(" ", strip=True),
+        )
+    return sections
+
+
 @pytest.mark.parametrize(
-    "publisher_keys, listed",
+    "publisher_keys, ssh_keys, listed, sections",
     [
-        ([], []),
-        ([IMPORTABLE_KEY, ROTATED_KEY], [IMPORTABLE_KEY_FPR, ROTATED_KEY_FPR]),
+        (
+            [],
+            [],
+            [],
+            {
+                "pgp": ([], "The publisher has no PGP keys."),
+                "ssh": ([], "The publisher has no SSH keys."),
+            },
+        ),
+        (
+            [IMPORTABLE_KEY, ROTATED_KEY],
+            [SSH_KEY],
+            [IMPORTABLE_KEY_FPR, ROTATED_KEY_FPR],
+            {
+                "pgp": (
+                    ["/pgp_keys.asc"],
+                    "These can also be downloaded in plain format from /pgp_keys.asc",
+                ),
+                "ssh": (
+                    ["/ssh_keys"],
+                    "These can also be downloaded in plain format from /ssh_keys",
+                ),
+            },
+        ),
     ],
 )
 async def test_credentials_lists_only_the_reported_keys(
-    aiohttp_client, aiohttp_server, database_location, publisher_keys, listed
+    aiohttp_client,
+    aiohttp_server,
+    database_location,
+    publisher_keys,
+    ssh_keys,
+    listed,
+    sections,
 ):
     client = await _keys_client(
         aiohttp_client,
@@ -1092,11 +1140,17 @@ async def test_credentials_lists_only_the_reported_keys(
         database_location,
         publisher_keys,
         [IMPORTABLE_KEY],
+        ssh_keys=ssh_keys,
     )
     seeded = await client.get("/archive-keyring.gpg")
     assert _fingerprints_of(await seeded.read()) == [IMPORTABLE_KEY_FPR]
     resp = await client.get("/credentials")
-    assert (resp.status, _listed_fingerprints(await resp.text())) == (200, listed)
+    html = await resp.text()
+    assert (resp.status, _listed_fingerprints(html), _key_sections(html)) == (
+        200,
+        listed,
+        sections,
+    )
 
 
 async def test_pgp_keys_serves_every_reported_key(
