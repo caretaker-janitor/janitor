@@ -66,8 +66,8 @@ to create branches and they build the resulting branches. The runner
 then fetches the results from each run and (if the run was successful)
 uploads the .debs and optionally proposes a change.
 
-The publisher is responsible for enforcing rate limiting, i.e. making sure
-that there are no more than X pull requests open per maintainer.
+The publisher limits the number of open merge proposals per rate limit
+bucket. See [Rate limiting](docs/production.md#rate-limiting).
 
 See the various files in ``devnotes/`` for details.
 

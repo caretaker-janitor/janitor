@@ -121,7 +121,6 @@ at once or overwhelm:
  * Honor 429s (and their Retry-After header) that forges sent
  * Obey the per-candidate rate-limiting-bucket
  * At most X pushes (configurable)
- * At most Y new merge proposals (configurable)
 
 ## The Git/Bzr Store
 

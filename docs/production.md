@@ -86,6 +86,18 @@ $ brz gitea-login https://gitea.example.com/
 $ brz launchpad-login janitor-bot
 ```
 
+## Rate limiting
+
+The publisher limits the open merge proposals in each rate limit bucket.
+A candidate's bucket is the `rate_limit_bucket` of its publish policy, and
+candidates without one are not limited. While a bucket is full, its runs
+wait for a later publish cycle. `janitor-publish --rate-limiter` chooses
+the limit.
+With the default, `slowstart`, a bucket may have one more open merge
+proposal than it has merged or applied ones, so a new bucket starts at one.
+`GET /rate-limits` on the publisher shows the open and maximum counts per
+bucket.
+
 ## Web UI login
 
 The web UI supports OAuth2 login, configured via `oauth2_provider` in

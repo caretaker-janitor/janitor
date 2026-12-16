@@ -35,6 +35,10 @@ change has built successfully.
 merge proposals for them, within the rate limits. It also keeps the status of
 those merge proposals up to date.
 
+- *rate limit bucket*: A group of candidates that share one limit on open
+merge proposals, named by the `rate_limit_bucket` of the candidate's
+publish policy. See [Rate limiting](production.md#rate-limiting).
+
 - *run*: One attempt at processing a candidate, from cloning the
 codebase through building the result.
 See [runs.md](runs.md).
