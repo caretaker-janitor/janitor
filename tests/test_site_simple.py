@@ -111,11 +111,15 @@ async def test_ws_notifications_forwards_redis_channels(
         }
         for channel in ["publish", "merge-proposal", "queue", "result"]:
             expected = hidden if channel == "queue" else queue
-            payload = json.dumps(queue)
-            for _ in range(100):
-                if await redis.publish(channel, payload):
-                    break
-                await asyncio.sleep(0.01)
+            # A bad message is skipped and the listener keeps going.
+            payloads = ["not json", json.dumps(queue)]
+            if channel == "queue":
+                payloads.insert(1, "[1]")
+            for payload in payloads:
+                for _ in range(100):
+                    if await redis.publish(channel, payload):
+                        break
+                    await asyncio.sleep(0.01)
             assert await ws.receive_json(timeout=5) == [channel, expected]
     assert app["runner_status"] == hidden
 
