@@ -2232,9 +2232,10 @@ async fn public_authed_route_with_bad_credentials_returns_401() {
 
 /// `POST /active-runs/{id}/finish` on the public router returns 403
 /// when the authenticated worker is different from the worker the
-/// run is assigned to. Guards the cross-worker authorization branch.
+/// run is assigned to, and 404 with a `reason` once the run is no
+/// longer active.
 #[tokio::test]
-async fn public_finish_returns_403_when_worker_does_not_own_run() {
+async fn public_finish_checks_the_run_is_active_and_owned() {
     let Some((app, state)) = test_utils::create_public_test_app_with_state_if_available()
         .await
         .expect("public app setup should either succeed or return None cleanly")
@@ -2284,11 +2285,11 @@ async fn public_finish_returns_403_when_worker_does_not_own_run() {
     let req = Request::builder()
         .method(Method::POST)
         .uri("/active-runs/run-owned-by-alice/finish")
-        .header("authorization", auth)
+        .header("authorization", &auth)
         .header("content-type", "multipart/form-data; boundary=x")
         .body(Body::from("--x--\r\n"))
         .unwrap();
-    let response = app.oneshot(req).await.unwrap();
+    let response = app.clone().oneshot(req).await.unwrap();
 
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
     let body = get_body(response).await;
@@ -2303,6 +2304,18 @@ async fn public_finish_returns_403_when_worker_does_not_own_run() {
         .active_runs
         .remove(&janitor_types::RunId::new("run-owned-by-alice").unwrap())
         .await;
+
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/active-runs/run-owned-by-alice/finish")
+        .header("authorization", auth)
+        .header("content-type", "multipart/form-data; boundary=x")
+        .body(Body::from("--x--\r\n"))
+        .unwrap();
+    let response = app.oneshot(req).await.unwrap();
+
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(get_body(response).await, json!({"reason": "Run not found"}));
 }
 
 /// End-to-end lifecycle test: seed a codebase and campaign, enqueue
