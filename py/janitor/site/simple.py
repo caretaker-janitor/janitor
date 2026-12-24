@@ -903,7 +903,11 @@ def main():
     import uvloop
 
     asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
-    sys.exit(asyncio.run(main_async(sys.argv[1:])))
+    try:
+        sys.exit(asyncio.run(main_async(sys.argv[1:])))
+    except web.GracefulExit:
+        # aiohttp raises this from its SIGINT and SIGTERM handlers, a normal stop.
+        pass
 
 
 if __name__ == "__main__":

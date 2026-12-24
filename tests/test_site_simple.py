@@ -19,6 +19,9 @@ import base64
 import hashlib
 import inspect
 import json
+import signal
+import subprocess
+import sys
 import tempfile
 from datetime import datetime, timedelta, timezone
 
@@ -71,6 +74,29 @@ async def test_main_without_setting(tmp_path, setting):
     with pytest.raises(SystemExit) as e:
         await main_async(["--config", str(path)])
     assert e.value.code == f"{path} has no {setting}"
+
+
+async def test_main_exits_cleanly_on_sigterm(tmp_path, database_location):
+    path = tmp_path / "janitor.conf"
+    path.write_text(f"""
+campaign {{ name: "lintian-fixes" }}
+artifact_location: "{tmp_path}"
+redis_location: "redis://localhost:1"
+database_location: "{database_location}"
+""")
+    args = ["--config", str(path), "--port", "0", "--public-port", "0"]
+    with subprocess.Popen(
+        [sys.executable, "-m", "janitor.site.simple", *args],
+        stderr=subprocess.PIPE,
+        text=True,
+    ) as p:
+        for line in p.stderr:
+            if "Public website and API listening" in line:
+                break
+        p.send_signal(signal.SIGTERM)
+        p.stderr.read()
+        p.wait(timeout=60)
+    assert p.returncode == 0
 
 
 async def test_create_app():
