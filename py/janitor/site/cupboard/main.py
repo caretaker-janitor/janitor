@@ -33,6 +33,7 @@ from ..service import (
     add_service_arguments,
     create_private_app,
     load_config,
+    run_service,
     serve,
     setup_logging,
     setup_static,
@@ -121,7 +122,7 @@ def main():
     import uvloop
 
     asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
-    sys.exit(asyncio.run(main_async(sys.argv[1:])))
+    run_service(main_async(sys.argv[1:]))
 
 
 if __name__ == "__main__":

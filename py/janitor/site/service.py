@@ -198,3 +198,12 @@ async def serve(
     finally:
         await public_runner.cleanup()
         await private_runner.cleanup()
+
+
+def run_service(main) -> None:
+    """Run the main coroutine of a service and exit with its result."""
+    try:
+        sys.exit(asyncio.run(main))
+    except web.GracefulExit:
+        # aiohttp raises this from its SIGINT and SIGTERM handlers, a normal stop.
+        pass
