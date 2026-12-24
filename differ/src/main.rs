@@ -243,7 +243,8 @@ async fn get_unchanged_run(
                   run.main_branch_revision
            FROM run
            LEFT JOIN debian_build ON debian_build.run_id = run.id
-           WHERE revision = $1 AND codebase = $2 AND result_code = 'success'
+           WHERE campaign IN ('control', 'unchanged')
+             AND revision = $1 AND codebase = $2 AND result_code = 'success'
              AND run.id = run.change_set
            ORDER BY finish_time DESC"#,
     )
@@ -1795,6 +1796,8 @@ mod tests {
         /// A database with codebase `foo` and these runs:
         /// - `ctl`: a successful control run of revision `base`, in its
         ///   own change set
+        /// - `same`: a later successful run of another campaign that
+        ///   left `base` unchanged
         /// - `r1`: a successful run on top of `base`
         /// - `r2`: a failed run on top of `base`
         /// - `r3`: a successful run on top of `other`, for which the only
@@ -1809,14 +1812,15 @@ mod tests {
                 .unwrap();
             sqlx::query(
                 "INSERT INTO change_set (id, campaign) VALUES \
-                 ('ctl', 'control'), ('r1', 'lintian-fixes'), ('r2', 'lintian-fixes'), \
-                 ('r3', 'lintian-fixes'), ('cs', 'lintian-fixes')",
+                 ('ctl', 'control'), ('same', 'lintian-fixes'), ('r1', 'lintian-fixes'), \
+                 ('r2', 'lintian-fixes'), ('r3', 'lintian-fixes'), ('cs', 'lintian-fixes')",
             )
             .execute(&db.pool)
             .await
             .unwrap();
             for (id, campaign, result_code, revision, main_branch_revision, change_set) in [
                 ("ctl", "control", "success", "base", "base", "ctl"),
+                ("same", "lintian-fixes", "success", "base", "base", "same"),
                 ("r1", "lintian-fixes", "success", "new1", "base", "r1"),
                 ("r2", "lintian-fixes", "build-failed", "new2", "base", "r2"),
                 ("in-cs", "lintian-fixes", "success", "other", "older", "cs"),
