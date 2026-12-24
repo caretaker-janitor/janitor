@@ -258,7 +258,8 @@ async fn get_unchanged_run(
                   run.main_branch_revision
            FROM run
            LEFT JOIN debian_build ON debian_build.run_id = run.id
-           WHERE revision = $1 AND codebase = $2 AND result_code = 'success'
+           WHERE campaign IN ('control', 'unchanged')
+             AND revision = $1 AND codebase = $2 AND result_code = 'success'
              AND run.id = run.change_set
            ORDER BY finish_time DESC"#,
     )
@@ -1205,12 +1206,15 @@ async fn candidate_pairs(
     };
     if revision == main_branch_revision {
         let rows = sqlx::query_as::<_, (RunId,)>(
-            r#"SELECT id FROM run
-               WHERE result_code = 'success' AND main_branch_revision = $1
-                 AND revision != main_branch_revision AND codebase = $2"#,
+            r#"SELECT run.id FROM run
+               INNER JOIN run AS unchanged_run ON unchanged_run.id = $3
+               WHERE unchanged_run.campaign IN ('control', 'unchanged')
+                 AND run.result_code = 'success' AND run.main_branch_revision = $1
+                 AND run.revision != run.main_branch_revision AND run.codebase = $2"#,
         )
         .bind(revision)
         .bind(&msg.codebase)
+        .bind(&msg.log_id)
         .fetch_all(pool)
         .await?;
         Ok(rows
@@ -1773,7 +1777,8 @@ mod tests {
         /// - `r1`: a successful run on top of `base`
         /// - `r2`: a failed run on top of `base`
         /// - `r3`: a successful run on top of `other`, for which the only
-        ///   successful run of `other` is part of a larger change set
+        ///   successful runs of `other` are part of a larger change set or
+        ///   from another campaign
         async fn setup() -> Option<TestDatabase> {
             let db = TestDatabase::new_optional_with_schema(TestSchema::Debian)
                 .await
@@ -1785,7 +1790,7 @@ mod tests {
             sqlx::query(
                 "INSERT INTO change_set (id, campaign) VALUES \
                  ('ctl', 'control'), ('r1', 'lintian-fixes'), ('r2', 'lintian-fixes'), \
-                 ('r3', 'lintian-fixes'), ('cs', 'lintian-fixes')",
+                 ('r3', 'lintian-fixes'), ('cs', 'lintian-fixes'), ('same', 'lintian-fixes')",
             )
             .execute(&db.pool)
             .await
@@ -1795,6 +1800,7 @@ mod tests {
                 ("r1", "lintian-fixes", "success", "new1", "base", "r1"),
                 ("r2", "lintian-fixes", "build-failed", "new2", "base", "r2"),
                 ("in-cs", "lintian-fixes", "success", "other", "older", "cs"),
+                ("same", "lintian-fixes", "success", "other", "other", "same"),
                 ("r3", "lintian-fixes", "success", "new3", "other", "r3"),
             ] {
                 sqlx::query(
@@ -1866,6 +1872,10 @@ mod tests {
                 vec![(run_id("ctl"), run_id("r1"))]
             );
             assert_eq!(pairs(msg("r3", Some("new3"), Some("other"))).await, vec![]);
+            assert_eq!(
+                pairs(msg("same", Some("other"), Some("other"))).await,
+                vec![]
+            );
             assert_eq!(pairs(msg("r1", None, None)).await, vec![]);
             assert_eq!(pairs(msg("r1", Some("new1"), None)).await, vec![]);
             assert_eq!(pairs(msg("r1", None, Some("base"))).await, vec![]);
