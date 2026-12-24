@@ -1116,6 +1116,39 @@ fn commit_files(
 }
 
 db_test! {
+    async fn test_admin_diff_only_exact_renames_past_rename_limit(test_db: TestDatabase) {
+        seed_codebase(test_db.pool(), "codebase").await;
+
+        let tmp = TempDir::new().unwrap();
+        let repo = git2::Repository::init_bare(tmp.path().join("codebase")).unwrap();
+        // a.txt and b.txt are alike, but with 1001 added and 1001 deleted
+        // files git diff does not compare their contents.
+        let text: String = (0..40).map(|i| format!("line {}\n", i)).collect();
+        let files = |prefix: &str, last: (&str, String)| -> Vec<(String, String)> {
+            (0..1000)
+                .map(|i| (format!("{}{}", prefix, i), format!("{} {}\n", prefix, i)))
+                .chain([(last.0.to_string(), last.1)])
+                .collect()
+        };
+        let commit = |files: &[(String, String)], parents: &[git2::Oid]| {
+            let files: Vec<(&str, &str)> = files.iter().map(|(n, c)| (n.as_str(), c.as_str())).collect();
+            commit_files(&repo, &files, "commit", parents)
+        };
+        let c1 = commit(&files("old", ("a.txt", text.clone())), &[]);
+        let c2 = commit(&files("new", ("b.txt", text.replace("line 0", "line zero"))), &[c1]);
+
+        let state = build_state(&tmp, &test_db, AppRole::Admin).await;
+        let app = web::create_admin_app(state, 0);
+
+        let resp = get(&app, &format!("/codebase/diff?old={}&new={}", c1, c2)).await;
+        assert_eq!(resp.status(), 200);
+        let body = body_text(resp).await;
+        assert!(body.contains("diff --git a/a.txt b/a.txt\ndeleted file mode 100644\n"));
+        assert!(body.contains("diff --git a/b.txt b/b.txt\nnew file mode 100644\n"));
+    }
+}
+
+db_test! {
     async fn test_admin_diff_matches_git_cli_output(test_db: TestDatabase) {
         seed_codebase(test_db.pool(), "codebase").await;
 

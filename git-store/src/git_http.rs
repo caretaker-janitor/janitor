@@ -118,6 +118,9 @@ pub async fn git_diff(
 
 type DiffChunk = Result<bytes::Bytes>;
 
+/// git's default `diff.renameLimit`.
+const RENAME_LIMIT: usize = 1000;
+
 fn diff_failed(e: git2::Error) -> GitStoreError {
     GitStoreError::GitDiffFailed(e.message().to_string())
 }
@@ -157,7 +160,18 @@ fn write_diff(
     let mut diff = repo
         .diff_tree_to_tree(Some(&old_tree), Some(&new_tree), Some(&mut opts))
         .map_err(diff_failed)?;
-    diff.find_similar(None).map_err(diff_failed)?;
+    // Inexact rename detection compares the contents of every added file
+    // with up to RENAME_LIMIT deleted ones. Above RENAME_LIMIT squared
+    // pairs, git diff only looks for exact renames, so do the same.
+    let count = |status| diff.deltas().filter(|d| d.status() == status).count();
+    if count(git2::Delta::Added) * count(git2::Delta::Deleted) > RENAME_LIMIT * RENAME_LIMIT {
+        let mut find = git2::DiffFindOptions::new();
+        find.renames(true).exact_match_only(true);
+        diff.find_similar(Some(&mut find))
+    } else {
+        diff.find_similar(None)
+    }
+    .map_err(diff_failed)?;
 
     let mut buf = Vec::with_capacity(DIFF_CHUNK_SIZE);
     let mut client_gone = false;
