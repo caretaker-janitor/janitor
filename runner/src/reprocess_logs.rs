@@ -232,7 +232,12 @@ pub async fn reprocess_run_logs(
     reschedule: bool,
 ) -> Result<Option<AnalyzedLog>, Error> {
     let is_dist = run.result_code.starts_with("dist-");
-    if run.result_code == "dist-no-tarball" || !(is_dist || run.result_code.starts_with("build-")) {
+    // These codes do not come from the log, so reanalyzing it would replace them.
+    if matches!(
+        run.result_code.as_str(),
+        "dist-no-tarball" | "build-action-unimplemented"
+    ) || !(is_dist || run.result_code.starts_with("build-"))
+    {
         return Ok(None);
     }
     let logname = LogFilename::new(if is_dist { "dist.log" } else { "build.log" }.to_string())
@@ -560,6 +565,16 @@ mod tests {
             0,
         )
         .await;
+        insert_run(
+            pool,
+            "not-from-log",
+            "lintian-fixes",
+            "build-action-unimplemented",
+            None,
+            0,
+        )
+        .await;
+        store_log(&logs, "not-from-log", "build.log", b"nothing to see here\n").await;
 
         let analysis = reprocess(pool, &logs, "changed", true)
             .await
@@ -588,6 +603,10 @@ mod tests {
             .unwrap()
             .is_none());
         assert!(reprocess(pool, &logs, "no-analyzer", false)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(reprocess(pool, &logs, "not-from-log", false)
             .await
             .unwrap()
             .is_none());
