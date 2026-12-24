@@ -563,6 +563,70 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn test_local_bzr_vcs_manager_get_diff() {
+        use breezyshim::branch::Branch;
+        use breezyshim::tree::MutableTree;
+        use breezyshim::workingtree::WorkingTree;
+
+        breezyshim::init();
+        let td = tempfile::tempdir().unwrap();
+        // A shared repository with a branch below it, as bzr-store lays it out.
+        let repo_path = td.path().join("mycodebase");
+        std::fs::create_dir(&repo_path).unwrap();
+        breezyshim::controldir::create(repo_path.as_path(), "2a", None)
+            .unwrap()
+            .create_repository(Some(true))
+            .unwrap();
+        let branch_path = repo_path.join("lintian-fixes");
+        let branch = breezyshim::controldir::create_branch_convenience_as_generic(
+            &Url::from_directory_path(&branch_path).unwrap(),
+            Some(true),
+            "2a",
+        )
+        .unwrap();
+        let wt = branch.controldir().open_workingtree().unwrap();
+        let commit = |content: &str| {
+            std::fs::write(branch_path.join("README"), format!("{content}\n")).unwrap();
+            wt.build_commit()
+                .message(content)
+                .committer("Test <test@example.com>")
+                .timestamp(1_700_000_000.0)
+                .commit()
+                .unwrap()
+        };
+        std::fs::write(branch_path.join("README"), "").unwrap();
+        wt.add(&[Path::new("README")]).unwrap();
+        let old_revid = commit("one");
+        let new_revid = commit("two");
+
+        let mgr = LocalBzrVcsManager::new(td.path().to_path_buf());
+        let codebase = CodebaseName::new("mycodebase").unwrap();
+        assert_eq!(
+            String::from_utf8(mgr.get_diff(&codebase, &old_revid, &new_revid).await).unwrap(),
+            "=== modified file 'README'\n\
+             --- a/README\t2023-11-14 22:13:20 +0000\n\
+             +++ b/README\t2023-11-14 22:13:20 +0000\n\
+             @@ -1,1 +1,1 @@\n\
+             -one\n\
+             +two\n\
+             \n"
+        );
+        assert_eq!(
+            String::from_utf8(
+                mgr.get_diff(&codebase, &RevisionId::null(), &old_revid)
+                    .await
+            )
+            .unwrap(),
+            "=== added file 'README'\n\
+             --- a/README\t1970-01-01 00:00:00 +0000\n\
+             +++ b/README\t2023-11-14 22:13:20 +0000\n\
+             @@ -0,0 +1,1 @@\n\
+             +one\n\
+             \n"
+        );
+    }
+
     #[test]
     fn test_remote_bzr_vcs_manager_repository_url() {
         let mgr = RemoteBzrVcsManager::new(Url::parse("https://vcs.example.com/bzr/").unwrap());
@@ -1017,21 +1081,11 @@ impl VcsManager for LocalBzrVcsManager {
             return vec![];
         }
         let repo = self.get_repository(codebase).unwrap().unwrap();
-        let output = tokio::process::Command::new("bzr")
-            .arg("diff")
-            .arg("-r")
-            .arg(format!("{}..{}", old_revid, new_revid))
-            .current_dir(repo.user_transport().local_abspath(Path::new(".")).unwrap())
-            .output()
-            .await
-            .unwrap();
-        if !output.status.success() {
-            panic!(
-                "bzr diff failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
-        output.stdout
+        let old_tree = repo.revision_tree(old_revid).unwrap();
+        let new_tree = repo.revision_tree(new_revid).unwrap();
+        let mut diff = Vec::new();
+        breezyshim::diff::show_diff_trees(&old_tree, &new_tree, &mut diff, None, None).unwrap();
+        diff
     }
 
     async fn get_revision_info(
