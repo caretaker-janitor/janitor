@@ -29,7 +29,7 @@
             <li>
                 Changeset: <a href="{{ url_for('cupboard-changeset', id=run.change_set) }}">{{ run.change_set }}</a>
             </li>
-            {% if vcs_url %}<li>Branch URL: {{ display_branch_url(vcs_browse, vcs_url) }}</li>{% endif %}
+            {% if branch_url %}<li>Branch URL: {{ display_branch_url(None, branch_url) }}</li>{% endif %}
             {% if run.result and 'upstream_branch_url' in run.result %}
                 <li>Upstream branch URL: {{ display_upstream_branch_url(result) }}</li>
             {% endif %}
