@@ -157,7 +157,7 @@ campaign {
 }
 """)
     campaign = config.campaign[0]
-    template.render(
+    page = template.render(
         worker_link_is_global=worker_link_is_global,
         run={
             "start_time": utcnow(),
@@ -172,7 +172,11 @@ campaign {
         publish_blockers=dict,
         format_timestamp=format_timestamp,
         format_duration=format_duration,
+        binary_packages=["hello"],
+        build_distribution="unchanged",
     )
+    assert BeautifulSoup(page, "html.parser").find("a", href="/unchanged") is None
+    assert "apt install -t unchanged hello" in page
 
 
 def test_classify_result_code_debian_validate():
