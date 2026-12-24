@@ -28,6 +28,12 @@ fn registry_static_dir(cargo_home: &Path, version: &str) -> Option<PathBuf> {
         .find(|dir| dir.is_dir())
 }
 
+/// The URL path that loggerhead's assets are served under, below the
+/// path prefix of the store.
+pub fn static_prefix(path_prefix: &str) -> String {
+    format!("{}/static", path_prefix)
+}
+
 /// Figure out where loggerhead's bundled `static/` directory lives.
 ///
 /// This is the directory `LOGGERHEAD_STATIC_DIR` names, which is how an

@@ -217,7 +217,7 @@ pub fn create_public_app(state: AppState, client_max_size: usize) -> Router {
         .layer(body_limit_layer(client_max_size));
     let router = match state.browser.static_dir() {
         Some(dir) => router.nest_service(
-            &crate::browse::static_prefix(&prefix),
+            &janitor_service::loggerhead::static_prefix(&prefix),
             tower_http::services::ServeDir::new(dir),
         ),
         None => router,

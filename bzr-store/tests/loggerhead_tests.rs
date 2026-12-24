@@ -139,5 +139,18 @@ fn test_loggerhead_changes_endpoint_reachable() {
         // The pages load their stylesheets and scripts from here.
         let resp = send(&public, get("/bzr/static/css/global.css")).await;
         assert_eq!(resp.status(), StatusCode::OK);
+
+        // Under another path prefix, the pages and their links keep it.
+        let mut cfg = build_config(tmp.path(), test_db_url(&test_db));
+        cfg.bzr.path_prefix = "/janitor/bzr".to_string();
+        let (_admin, public) = create_applications(cfg, janitor_config_with_campaign())
+            .await
+            .unwrap();
+        let resp = send(&public, get("/janitor/bzr/foo/changes")).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let text = body_text(resp).await.replace("&#x2F;", "/");
+        assert!(text.contains("/janitor/bzr/static/"), "{}", text);
+        let resp = send(&public, get("/janitor/bzr/static/css/global.css")).await;
+        assert_eq!(resp.status(), StatusCode::OK);
     });
 }

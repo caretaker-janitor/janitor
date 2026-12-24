@@ -351,7 +351,8 @@ mod tests {
                 "expected text/html for Accept */*, got {}",
                 content_type
             );
-            let text = body_text(resp).await;
+            // Read the links as a browser does: Tera escapes `/` as `&#x2F;`.
+            let text = body_text(resp).await.replace("&#x2F;", "/");
             assert!(text.contains("Bazaar Repositories"), "body: {}", text);
             assert!(
                 text.contains("foo"),
@@ -364,6 +365,20 @@ mod tests {
                 "expected href=\"/bzr/foo/\" in HTML: {}",
                 text
             );
+
+            // Under another path prefix, or at the root, the links keep it.
+            for (prefix, list) in [("/janitor/bzr", "/janitor/bzr/"), ("", "/")] {
+                let mut cfg = build_config(tmp.path(), test_db_url(&test_db));
+                cfg.bzr.path_prefix = prefix.to_string();
+                let (_admin, public) = create_applications(cfg, janitor_config_with_campaign())
+                    .await
+                    .unwrap();
+                let text = body_text(send(&public, get_accept(list, "text/html")).await)
+                    .await
+                    .replace("&#x2F;", "/");
+                let link = format!("href=\"{}/foo/\"", prefix);
+                assert!(text.contains(&link), "expected {} in HTML: {}", link, text);
+            }
         }
     }
 

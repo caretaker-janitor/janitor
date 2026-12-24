@@ -93,7 +93,7 @@ impl Browser {
             false,
             None,
             format!("{}/{}", path_prefix, codebase),
-            static_prefix(path_prefix),
+            janitor_service::loggerhead::static_prefix(path_prefix),
         ));
         let router = loggerhead::app::build_router(lh_state);
         Ok(self
@@ -103,11 +103,6 @@ impl Browser {
             .get_or_insert(codebase.clone(), || router)
             .clone())
     }
-}
-
-/// The URL path that loggerhead's assets are served under.
-pub fn static_prefix(path_prefix: &str) -> String {
-    format!("{}/static", path_prefix)
 }
 
 /// Split a `{path_prefix}/{codebase}/...` path into the `{codebase}`

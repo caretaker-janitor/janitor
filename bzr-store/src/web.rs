@@ -309,11 +309,11 @@ pub fn create_admin_app(state: AppState, client_max_size: usize) -> Router {
 /// Create the public application.
 ///
 /// Matches `py/janitor/bzr_store.py::create_web_app` public-side:
-/// routes live under the `/bzr/` prefix, `GET /` returns an empty home
-/// response, and `GET /bzr/` content-negotiates a repo list
-/// (JSON / text / HTML). The smart protocol is always mounted — the
-/// *write* part is gated by `is_worker` inside the handler via
-/// `AppState::resolve_allow_writes`.
+/// routes live under the path prefix (`/bzr` by default), `GET /`
+/// returns an empty home response, and `GET {prefix}/`
+/// content-negotiates a repo list (JSON / text / HTML). The smart
+/// protocol is always mounted — the *write* part is gated by
+/// `is_worker` inside the handler via `AppState::resolve_allow_writes`.
 ///
 /// `/health`, `/ready`, and `/metrics` are **not** exposed here —
 /// those stay on the admin app, matching the Python route table.
@@ -326,15 +326,21 @@ pub fn create_admin_app(state: AppState, client_max_size: usize) -> Router {
 /// Python deployment relied on).
 pub fn create_public_app(state: AppState, client_max_size: usize) -> Router {
     let static_dir = state.loggerhead_static_dir.clone();
-    let router = Router::new()
-        .route("/", get(home_handler))
-        .route("/bzr/", get(public_repo_list_handler))
-        .nest("/bzr", bzr_router())
+    let prefix = state.config.path_prefix.clone();
+    let router = Router::new().route(&format!("{}/", prefix), get(public_repo_list_handler));
+    let router = if prefix.is_empty() {
+        router.merge(bzr_router())
+    } else {
+        router
+            .route("/", get(home_handler))
+            .nest(&prefix, bzr_router())
+    };
+    let router = router
         .with_state(state)
         .layer(body_limit_layer(client_max_size));
     let router = match static_dir {
         Some(dir) => router.nest_service(
-            crate::bzr_browse::STATIC_PREFIX,
+            &janitor_service::loggerhead::static_prefix(&prefix),
             tower_http::services::ServeDir::new(dir),
         ),
         None => router,
@@ -369,7 +375,7 @@ async fn home_handler() -> Response {
     (StatusCode::OK, "").into_response()
 }
 
-/// `GET /bzr/` — content-negotiated repository listing. Returns sorted
+/// `GET {prefix}/` — content-negotiated repository listing. Returns sorted
 /// codebase names in whichever of JSON, plain text, or HTML the client
 /// prefers. Matches `py/janitor/bzr_store.py::handle_repo_list`.
 #[utoipa::path(
@@ -406,6 +412,7 @@ async fn public_repo_list_handler(
             let mut ctx = Context::new();
             ctx.insert("vcs", "bzr");
             ctx.insert("repositories", &names);
+            ctx.insert("path_prefix", &state.config.path_prefix);
             let html = state
                 .templates
                 .render("repo-list.html", &ctx)
@@ -724,7 +731,7 @@ pub fn init_templates() -> Tera {
     <h1>Bazaar Repositories</h1>
     <ul>
     {% for repo in repositories %}
-        <li><a href="/bzr/{{ repo }}/">{{ repo }}</a></li>
+        <li><a href="{{ path_prefix }}/{{ repo }}/">{{ repo }}</a></li>
     {% endfor %}
     </ul>
 </body>
@@ -822,6 +829,7 @@ mod tests {
         let mut ctx = Context::new();
         ctx.insert("vcs", "bzr");
         ctx.insert("repositories", &vec!["foo".to_string(), "bar".to_string()]);
+        ctx.insert("path_prefix", "/bzr");
         let out = tera.render("repo-list.html", &ctx).unwrap();
         assert!(out.contains("foo"));
         assert!(out.contains("bar"));

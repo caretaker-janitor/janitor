@@ -73,13 +73,7 @@ pub fn default_path_prefix() -> String {
     "/git".to_string()
 }
 
-/// Require a leading `/` and drop any trailing `/`, so `/` means the root.
-pub fn normalize_path_prefix(prefix: &str) -> Result<String, String> {
-    if !prefix.starts_with('/') {
-        return Err(format!("path prefix {:?} must start with /", prefix));
-    }
-    Ok(prefix.trim_end_matches('/').to_string())
-}
+pub use janitor_service::normalize_path_prefix;
 
 fn deserialize_path_prefix<'de, D>(deserializer: D) -> Result<String, D::Error>
 where
