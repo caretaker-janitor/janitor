@@ -370,8 +370,8 @@ pub struct CandidateUpload {
     pub bucket: Option<String>,
     /// Who is requesting the run; appended to the generated requester.
     pub requester: Option<String>,
-    /// Ids of candidates that this one is a followup for.
-    pub followup_for: Option<Vec<i32>>,
+    /// Ids of the runs that this candidate is a followup for.
+    pub followup_for: Option<Vec<RunId>>,
 }
 
 /// A candidate that was scheduled by `POST /candidates`.

@@ -17,7 +17,7 @@ use janitor_types::api::runner::{
 };
 use janitor_types::api::worker::{Build, Codemod};
 use janitor_types::api::VcsInfo;
-use janitor_types::{Campaign, ChangeSetId, CodebaseName};
+use janitor_types::{Campaign, ChangeSetId, CodebaseName, RunId};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -1923,7 +1923,8 @@ async fn post_candidates_records_unknown_codebase_via_fk_violation() {
     );
 }
 
-/// `POST /candidates` stores the known candidate and lists every unknown name.
+/// `POST /candidates` stores the known candidate with its followup, and lists
+/// every unknown name.
 #[tokio::test]
 async fn post_candidates_records_unknowns() {
     let Some((app, state)) = setup_with_campaign().await else {
@@ -1944,6 +1945,15 @@ async fn post_candidates_records_unknowns() {
     .execute(&pool)
     .await
     .expect("insert change_set");
+    sqlx::query(
+        "INSERT INTO run (id, command, campaign, codebase, result_code, \
+                          start_time, finish_time, logfilenames, change_set) \
+         VALUES ('cand-unk-origin', '', 'origin-campaign', 'cand-unk-b', 'success', \
+                 NOW() - INTERVAL '1 minute', NOW(), '{}', 'cand-unk-known')",
+    )
+    .execute(&pool)
+    .await
+    .expect("insert run");
 
     let candidate = |codebase: &str, campaign: &str| CandidateUpload {
         codebase: CodebaseName::new(codebase).unwrap(),
@@ -1961,6 +1971,7 @@ async fn post_candidates_records_unknowns() {
     let body = vec![
         CandidateUpload {
             change_set: Some(ChangeSetId::new("cand-unk-known").unwrap()),
+            followup_for: Some(vec![RunId::new("cand-unk-origin").unwrap()]),
             ..candidate("cand-unk-a", "test-campaign")
         },
         candidate("cand-unk-a", "no-such-campaign"),
@@ -2018,6 +2029,50 @@ async fn post_candidates_records_unknowns() {
         candidates,
         vec![("cand-unk-a".to_string(), Some("cand-unk-known".to_string()))]
     );
+
+    let followups: Vec<(String, String)> = sqlx::query_as(
+        "SELECT origin, codebase FROM followup
+         JOIN candidate ON candidate.id = followup.candidate",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("followup lookup");
+    assert_eq!(
+        followups,
+        vec![("cand-unk-origin".to_string(), "cand-unk-a".to_string())]
+    );
+}
+
+/// `POST /candidates` fails, and stores nothing, when a followup names an
+/// unknown run.
+#[tokio::test]
+async fn post_candidates_unknown_followup_run_fails() {
+    let Some((app, state)) = setup_with_campaign().await else {
+        eprintln!("skipping: no test resources");
+        return;
+    };
+    let pool = state.database.pool().clone();
+    insert_codebase(&pool, "cand-fu").await;
+
+    let body = json!([{
+        "codebase": "cand-fu",
+        "campaign": "test-campaign",
+        "followup_for": ["no-such-run"],
+    }]);
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/candidates")
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let response = app.oneshot(req).await.unwrap();
+
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let candidates: i64 = sqlx::query_scalar("SELECT count(*) FROM candidate")
+        .fetch_one(&pool)
+        .await
+        .expect("candidate count");
+    assert_eq!(candidates, 0);
 }
 
 /// `GET /health` returns the full JSON health report with the four

@@ -1493,12 +1493,14 @@ async fn upload_candidates(
             .execute(&mut *tx)
             .await
             {
-                log::warn!(
+                log::error!(
                     "Failed to insert followup {}->{}: {}",
                     origin_id,
                     candidate_id,
                     e
                 );
+                let _ = tx.rollback().await;
+                return db_error();
             }
         }
 
@@ -5283,6 +5285,13 @@ distribution {
                 .unwrap_err(),
             "invalid change set id: \"../cs\""
         );
+        assert_eq!(
+            parse(
+                json!({"codebase": "pkg", "campaign": "lintian-fixes", "followup_for": ["../run"]})
+            )
+            .unwrap_err(),
+            "invalid run id: \"../run\""
+        );
     }
 
     #[test]
@@ -5293,9 +5302,9 @@ distribution {
             "invalid type: string \"5\", expected i64"
         );
         assert_eq!(
-            parse(json!({"codebase": "pkg", "campaign": "lintian-fixes", "followup_for": ["1"]}))
+            parse(json!({"codebase": "pkg", "campaign": "lintian-fixes", "followup_for": [1]}))
                 .unwrap_err(),
-            "invalid type: string \"1\", expected i32"
+            "invalid type: integer `1`, expected a string"
         );
     }
 
