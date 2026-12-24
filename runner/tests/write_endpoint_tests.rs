@@ -3884,6 +3884,34 @@ async fn get_workers_reports_run_count_per_worker() {
     );
 }
 
+/// `GET /admin/workers` leaves `last_seen` out for a worker that has
+/// not contacted the runner, as `GET /workers` does.
+#[tokio::test]
+async fn admin_workers_omits_unknown_last_seen() {
+    let Some((app, state)) = setup().await else {
+        eprintln!("skipping: no test resources");
+        return;
+    };
+    state
+        .auth_service
+        .create_worker("never-seen", "pw", None)
+        .await
+        .expect("create worker");
+
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("/admin/workers")
+        .body(Body::empty())
+        .unwrap();
+    let response = app.oneshot(req).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = get_body(response).await;
+    assert_eq!(
+        body["workers"],
+        json!([{"name": "never-seen", "status": "failed", "link": null, "run_count": 0}])
+    );
+}
+
 /// `POST /resume/check` for a nonexistent (campaign, revision) returns
 /// `{resume_available: false, message: ...}`.
 #[tokio::test]
