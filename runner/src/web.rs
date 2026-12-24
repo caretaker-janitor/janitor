@@ -4481,6 +4481,14 @@ async fn assign_work_internal(
             &format!("Forge {} rate-limited us; retry after {}s", host, wait_secs),
         )
         .await;
+        if let Err(e) = state
+            .database
+            .unassign_queue_item(assignment.queue_item.id)
+            .await
+        {
+            log::error!("Failed to unassign queue item from Redis: {}", e);
+            MetricsCollector::record_redis_error("unassign_queue_item");
+        }
 
         return (
             StatusCode::SERVICE_UNAVAILABLE,
