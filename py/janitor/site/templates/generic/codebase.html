@@ -20,7 +20,7 @@
                     Last processed: {{ format_timestamp(previous_runs[0].finish_time) }} (took {{ format_duration(previous_runs[0].finish_time - previous_runs[0].start_time) }})
                 </li>
             {% endif %}
-            {% if vcs_url %}<li>Branch URL: {{ display_branch_url(vcs_browse, vcs_url) }}</li>{% endif %}
+            {% if branch_url %}<li>Branch URL: {{ display_branch_url(web_url, branch_url) }}</li>{% endif %}
             {% if queue_position %}
                 <li id="queue-position.{{ codebase }}">
                     Queue position: {{ queue_position }}
@@ -58,6 +58,7 @@
                     {{ merge_command(run.codebase, campaign_name, run.result_branches, vcs_type) }}
                 </div>
                 {{ display_vcs_diffs(show_diff, run.result_branches, run.result_tags) }}
+                {% set debdiff = show_debdiff() %}
                 {% if debdiff %}
                     <h2>Debdiff</h2>
                     {% if debdiff.split('\n')|length < 200 %}

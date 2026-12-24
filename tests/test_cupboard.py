@@ -157,13 +157,14 @@ campaign {
 }
 """)
     campaign = config.campaign[0]
-    template.render(
+    html = template.render(
         worker_link_is_global=worker_link_is_global,
         run={
             "start_time": utcnow(),
             "finish_time": utcnow(),
             "change_set": "some-change-set",
         },
+        branch_url="https://example.com/foo.git",
         success_probability=0.2,
         classify_result_code=classify_result_code,
         show_debdiff=lambda: "",
@@ -173,6 +174,38 @@ campaign {
         format_timestamp=format_timestamp,
         format_duration=format_duration,
     )
+    items = BeautifulSoup(html, "html.parser").find("ul", class_="metadata")("li")
+    texts = [li.get_text(" ", strip=True) for li in items]
+    assert [text for text in texts if text.startswith("Branch URL:")] == [
+        "Branch URL: https://example.com/foo.git"
+    ]
+
+
+def test_render_codebase():
+    env = _cupboard_env()
+    env.globals.update(TEMPLATE_ENV)
+    config = read_config_string('campaign { name: "some-fixes" }')
+    html = env.get_template("generic/codebase.html").render(
+        codebase="foo",
+        campaign_name="some-fixes",
+        campaign=config.campaign[0],
+        branch_url="https://example.com/foo.git",
+        web_url="https://example.com/foo",
+        run_id="run-1",
+        result_code="success",
+        run={"codebase": "foo", "result_branches": [("main", "main", "a", "b")]},
+        show_diff=lambda role: "",
+        show_debdiff=lambda: "<p>binary changes</p>",
+    )
+    page = BeautifulSoup(html, "html.parser")
+    [branch] = [
+        li
+        for li in page.find("ul", class_="metadata")("li")
+        if li.get_text().startswith("Branch URL:")
+    ]
+    assert branch.get_text(" ", strip=True) == "Branch URL: https://example.com/foo.git"
+    assert branch.a["href"] == "https://example.com/foo"
+    assert "Debdiff" in [h2.get_text() for h2 in page("h2")]
 
 
 def test_classify_result_code_debian_validate():
