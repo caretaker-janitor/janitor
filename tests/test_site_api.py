@@ -30,6 +30,7 @@ from janitor import utcnow
 from janitor.config import read_string as read_config_string
 from janitor.site import TEMPLATE_ENV, template_loader
 from janitor.site.api import ScheduleRequestSchema, create_app, request_backend
+from janitor.vcs import RemoteGitVcsManager
 
 from .conftest import _insert_codebase, _insert_run
 
@@ -52,12 +53,13 @@ async def create_client(
     differ_url=None,
     user=None,
     config="",
+    vcs_managers=None,
 ):
     config = read_config_string(config)
     app = create_app(
         publisher_url=publisher_url,
         runner_url=runner_url,
-        vcs_managers={},
+        vcs_managers=vcs_managers or {},
         differ_url=differ_url,
         config=config,
         db=db,
@@ -614,6 +616,17 @@ async def test_run_diff(aiohttp_client, db):
             "result_branches": [{"role": "main", "revision": None}],
             "vcs_type": "git",
         },
+        "r4": {
+            "codebase": "foo",
+            "result_branches": [
+                {
+                    "role": "main",
+                    "base_revision": "git-v1:" + "1" * 40,
+                    "revision": "git-v1:" + "2" * 40,
+                }
+            ],
+            "vcs_type": "git",
+        },
     }
 
     async def handle_run(request):
@@ -622,11 +635,20 @@ async def test_run_diff(aiohttp_client, db):
             raise web.HTTPNotFound()
         return web.json_response(runs[run_id])
 
+    async def handle_git_diff(request):
+        return web.Response(body=b"+new line\n")
+
     runner_app = web.Application()
     runner_app.router.add_get("/runs/{run_id}", handle_run)
     runner_client = await aiohttp_client(runner_app)
+    store_app = web.Application()
+    store_app.router.add_get("/git/foo/diff", handle_git_diff)
+    store_client = await aiohttp_client(store_app)
     client = await create_client(
-        aiohttp_client, db, runner_url=str(runner_client.make_url("/"))
+        aiohttp_client,
+        db,
+        runner_url=str(runner_client.make_url("/")),
+        vcs_managers={"git": RemoteGitVcsManager(str(store_client.make_url("/git/")))},
     )
 
     got = []
@@ -646,6 +668,19 @@ async def test_run_diff(aiohttp_client, db):
         ("/run/r2/diff?role=other", 404, "no other branch for run r2"),
         ("/run/r3/diff", 200, "Branch deleted"),
     ]
+
+    browser = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+    content_types = {}
+    for accept in ["*/*", "text/x-diff", "text/plain", "text/html", browser]:
+        resp = await client.get("/run/r4/diff", headers={"Accept": accept})
+        content_types[accept] = resp.content_type
+    assert content_types == {
+        "*/*": "text/x-diff",
+        "text/x-diff": "text/x-diff",
+        "text/plain": "text/x-diff",
+        "text/html": "text/html",
+        browser: "text/html",
+    }
 
 
 async def test_archive_diff(aiohttp_client, db):
