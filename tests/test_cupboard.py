@@ -15,6 +15,9 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import re
+import sys
+import threading
+import time
 from datetime import datetime, timedelta, timezone
 
 import aiohttp_jinja2
@@ -26,7 +29,7 @@ from jinja2 import Environment
 from yarl import URL
 
 from janitor import utcnow
-from janitor._site import find_dist_log_failure
+from janitor._site import find_build_log_failure, find_dist_log_failure
 from janitor.config import read_string as read_config_string
 from janitor.logs import LogRetrievalError, get_log_manager
 from janitor.site import (
@@ -700,6 +703,32 @@ def test_find_dist_log_failure_reads_bytes():
     assert find_dist_log_failure(b"hello\nworld\n", 15) == (2, (1, 2), None)
     with pytest.raises(ValueError):
         find_dist_log_failure(b"\xff\n", 15)
+
+
+def test_find_build_log_failure_lets_other_threads_run():
+    log = b"".join(b"compiling foo%d.c\n" % i for i in range(1000))
+    stop = threading.Event()
+    ran = []
+
+    def other_thread():
+        while not stop.is_set():
+            ran.append(None)
+            time.sleep(0)
+
+    # Only a thread that waits or releases the GIL lets the others run.
+    switch_interval = sys.getswitchinterval()
+    sys.setswitchinterval(1000)
+    thread = threading.Thread(target=other_thread)
+    thread.start()
+    try:
+        before = len(ran)
+        find_build_log_failure(log, 15)
+        during = len(ran) - before
+    finally:
+        stop.set()
+        thread.join()
+        sys.setswitchinterval(switch_interval)
+    assert during > 0
 
 
 async def test_evaluate_unknown_run_returns_404(db):
