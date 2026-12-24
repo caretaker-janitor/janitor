@@ -110,7 +110,10 @@ pub fn debian_make_changes(
 
     // Prevent 404s because files have gone away:
     dist_command.push("--apt-update".to_string());
-    dist_command.push("--apt-dist-upgrade".to_string());
+    // Without a session, this would upgrade the worker's own system.
+    if !dist_env.is_empty() {
+        dist_command.push("--apt-dist-upgrade".to_string());
+    }
 
     let dist_env = dist_env
         .into_iter()
@@ -489,15 +492,53 @@ mod tests {
             .make_changes(
                 &tree,
                 std::path::Path::new(""),
-                &["sh", "-c", "touch foo; echo Do a thing"],
+                &[
+                    "sh",
+                    "-c",
+                    "touch foo; eval \"set -- $DIST\"; printf '%s\\n' \"$@\"",
+                ],
                 output_directory.as_ref(),
                 None,
             )
             .unwrap();
+        let dist_args = |apt: &str| {
+            format!(
+                "janitor-dist\n--log-directory={}\n--packaging={}\n{}",
+                output_directory.display(),
+                td.path().join("main/debian").display(),
+                apt
+            )
+        };
         assert_eq!(result.value(), None);
-        assert_eq!(result.description(), Some("Do a thing\n".to_string()));
+        assert_eq!(result.description(), Some(dist_args("--apt-update\n")));
         assert_eq!(result.context(), serde_json::Value::Null);
         assert_eq!(result.tags(), Vec::new());
+
+        // Only a chroot gets apt dist-upgrade.
+        let target = DebianTarget::new(maplit::hashmap! {
+            "COMMITTER".to_string() => "Joe Example <joe@example.com>".to_string(),
+            "CHROOT".to_string() => "sid-amd64-sbuild".to_string(),
+        });
+        let result = target
+            .make_changes(
+                &tree,
+                std::path::Path::new(""),
+                &[
+                    "sh",
+                    "-c",
+                    "touch bar; eval \"set -- $DIST\"; printf '%s\\n' \"$@\"",
+                ],
+                output_directory.as_ref(),
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            result.description(),
+            Some(format!(
+                "SCHROOT=sid-amd64-sbuild\n{}",
+                dist_args("--apt-update\n--apt-dist-upgrade\n")
+            ))
+        );
     }
 
     fn validate_target() -> DebianTarget {
