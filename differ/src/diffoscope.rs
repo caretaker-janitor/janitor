@@ -6,6 +6,7 @@ use patchkit::unified::{iter_hunks, splitlines, HunkLine};
 use pyo3::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::sync::{Mutex, PoisonError};
 use tracing::{debug, warn};
 
 /// A node in the diffoscope JSON tree.
@@ -285,6 +286,10 @@ pub fn filter_boring(
         .collect();
 }
 
+/// Held while rendering HTML, which swaps the process-wide `sys.stdout`
+/// and `sys.argv`, so that renders on other threads cannot interleave.
+static HTML_RENDER: Mutex<()> = Mutex::new(());
+
 /// Render a diffoscope tree using the diffoscope Python presenters.
 pub fn format_diffoscope(
     diff: &DiffoscopeOutput,
@@ -296,7 +301,11 @@ pub fn format_diffoscope(
         return Ok(serde_json::to_string(diff)?);
     }
 
-    Ok(Python::attach(|py| -> PyResult<String> {
+    // Taken before attaching to Python, so a thread waiting for it does
+    // not hold the GIL that the render needs.
+    let html_render = (content_type == "text/html")
+        .then(|| HTML_RENDER.lock().unwrap_or_else(PoisonError::into_inner));
+    let result = Python::attach(|py| -> PyResult<String> {
         let reader = py
             .import("diffoscope.readers.json")?
             .getattr("JSONReaderV1")?
@@ -369,7 +378,9 @@ pub fn format_diffoscope(
                 "unknown content type {content_type:?}"
             ))),
         }
-    })?)
+    });
+    drop(html_render);
+    Ok(result?)
 }
 
 #[cfg(test)]
@@ -498,8 +509,25 @@ mod tests {
 
     #[test]
     fn format_html_starts_with_doctype() {
-        let html = format_diffoscope(&sample_diff(), "text/html", "title", None).unwrap();
-        assert!(html.starts_with("<!DOCTYPE html>"));
+        // Big enough that the renders on the threads below overlap.
+        let mut diff = sample_diff();
+        diff.details = vec![diff.details[0].clone(); 20];
+        let pages: Vec<String> = std::thread::scope(|s| {
+            let renders: Vec<_> = (0..8)
+                .map(|i| {
+                    let diff = &diff;
+                    s.spawn(move || {
+                        format_diffoscope(diff, "text/html", &format!("title{i}"), None).unwrap()
+                    })
+                })
+                .collect();
+            renders.into_iter().map(|r| r.join().unwrap()).collect()
+        });
+        for (i, html) in pages.iter().enumerate() {
+            assert!(html.starts_with("<!DOCTYPE html>"));
+            assert_eq!(html.matches("<title>").count(), 1);
+            assert!(html.contains(&format!("<title>title{i}</title>")));
+        }
     }
 
     #[test]
