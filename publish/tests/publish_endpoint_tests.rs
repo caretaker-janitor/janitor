@@ -13,7 +13,7 @@ use janitor_publish::web::{
 };
 use janitor_publish::{AppState, PublishWorker};
 use janitor_types::api::publish::{
-    EmptyResponse, ErrorResponse, NotFoundResponse, SuccessWithUrlResponse,
+    EmptyResponse, ErrorResponse, NotFoundResponse, PublishNothingResponse, SuccessWithUrlResponse,
 };
 use janitor_types::publish::MergeProposalStatus;
 use janitor_types::{Campaign, ChangeSetId, CodebaseName};
@@ -319,6 +319,40 @@ test_with_database! {
             .unwrap();
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+}
+
+test_with_database! {
+    schema = Core;
+    async fn publish_endpoint_skips_roles_with_skip_policy(test_db: TestDatabase) {
+        seed_codebase_and_run(test_db.pool(), "cb-1", "lintian-fixes").await;
+        sqlx::raw_sql(
+            "INSERT INTO named_publish_policy (name, per_branch_policy) VALUES ('policy', ARRAY[
+                 ROW('main', 'skip'::publish_mode, NULL::int)::branch_publish_policy]);
+             INSERT INTO candidate (campaign, value, command, publish_policy, codebase)
+                 VALUES ('lintian-fixes', 100, 'noop', 'policy', 'cb-1');
+             INSERT INTO new_result_branch (run_id, role, remote_name, base_revision, revision)
+                 VALUES ('run-1', 'main', 'main', 'rev-base', 'rev-tip')",
+        )
+        .execute(test_db.pool())
+        .await
+        .unwrap();
+
+        let app = build_app(test_db.pool().clone()).await;
+        let req = Request::builder()
+            .method("POST")
+            .uri("/lintian-fixes/cb-1/publish")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(""))
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: PublishNothingResponse = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body.run_id.as_str(), "run-1");
+        assert_eq!(body.description, "Nothing to do");
     }
 }
 
