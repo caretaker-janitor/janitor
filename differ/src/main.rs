@@ -16,7 +16,7 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::{Path as StdPath, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::{OnceCell, Semaphore};
 use tokio_util::io::ReaderStream;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -74,55 +74,34 @@ fn record_precache_started(trigger: &'static str) {
 }
 
 /// Coordinates concurrent generation of the same cache entry. When one
-/// task is generating for key K, others wait on the Notify instead of
+/// task is generating for key K, others wait for its outcome instead of
 /// re-running the (expensive) command. Weak refs let entries evaporate
-/// once no waiter holds them, so the map does not grow unbounded.
-#[derive(Default)]
-struct InFlight {
-    map: Mutex<HashMap<(RunId, RunId), Weak<Notify>>>,
+/// once no request holds them, so the map does not grow unbounded.
+struct InFlight<T> {
+    map: Mutex<HashMap<(RunId, RunId), Weak<Outcome<T>>>>,
 }
 
-impl InFlight {
-    /// Return either a fresh `Notify` guard (caller must generate and
-    /// then call `finish`) or an existing `Notify` to wait on.
-    fn acquire(&self, key: (RunId, RunId)) -> InFlightHandle<'_> {
-        let mut m = self.map.lock().expect("in-flight mutex poisoned");
-        if let Some(existing) = m.get(&key).and_then(Weak::upgrade) {
-            InFlightHandle::Wait(existing)
-        } else {
-            let notify = Arc::new(Notify::new());
-            m.insert(key.clone(), Arc::downgrade(&notify));
-            InFlightHandle::Generate(GenerateGuard {
-                inflight: self,
-                key,
-                notify,
-            })
+type Outcome<T> = OnceCell<std::result::Result<T, Arc<Error>>>;
+
+impl<T> Default for InFlight<T> {
+    fn default() -> Self {
+        Self {
+            map: Mutex::default(),
         }
     }
 }
 
-enum InFlightHandle<'a> {
-    Generate(GenerateGuard<'a>),
-    Wait(Arc<Notify>),
-}
-
-struct GenerateGuard<'a> {
-    inflight: &'a InFlight,
-    key: (RunId, RunId),
-    notify: Arc<Notify>,
-}
-
-impl Drop for GenerateGuard<'_> {
-    fn drop(&mut self) {
-        // Remove the entry (Weak may still point to notify but new
-        // callers should generate anew if they arrive after us) and
-        // wake any waiters so they retry the cache read.
-        self.inflight
-            .map
-            .lock()
-            .expect("in-flight mutex poisoned")
-            .remove(&self.key);
-        self.notify.notify_waiters();
+impl<T> InFlight<T> {
+    /// Return the outcome shared by all current requests for `key`.
+    fn get(&self, key: (RunId, RunId)) -> Arc<Outcome<T>> {
+        let mut m = self.map.lock().expect("in-flight mutex poisoned");
+        m.retain(|_, outcome| outcome.strong_count() > 0);
+        if let Some(existing) = m.get(&key).and_then(Weak::upgrade) {
+            return existing;
+        }
+        let outcome = Arc::new(Outcome::default());
+        m.insert(key, Arc::downgrade(&outcome));
+        outcome
     }
 }
 
@@ -174,8 +153,8 @@ struct AppState {
     precache_slots: Arc<Semaphore>,
     /// Deduplicates in-flight generation of the same debdiff or
     /// diffoscope cache entry.
-    debdiff_inflight: Arc<InFlight>,
-    diffoscope_inflight: Arc<InFlight>,
+    debdiff_inflight: Arc<InFlight<Vec<u8>>>,
+    diffoscope_inflight: Arc<InFlight<DiffoscopeOutput>>,
 }
 
 impl AppState {
@@ -632,16 +611,16 @@ async fn handle_diffoscope_inner(
 }
 
 /// Load a diff from the cache, or generate it. Concurrent requests for
-/// the same pair of runs wait for a single generation and then re-read
-/// the cache.
+/// the same pair of runs share a single generation and its result.
 async fn load_or_generate<T, L, G>(
-    inflight: &InFlight,
+    inflight: &InFlight<T>,
     kind: &'static str,
     key: (RunId, RunId),
     load: impl Fn() -> L,
     generate: impl Fn() -> G,
 ) -> Result<T>
 where
+    T: Clone,
     L: std::future::Future<Output = Option<T>>,
     G: std::future::Future<Output = Result<T>>,
 {
@@ -650,30 +629,11 @@ where
         return Ok(v);
     }
 
-    let guard = match inflight.acquire(key.clone()) {
-        InFlightHandle::Generate(g) => g,
-        InFlightHandle::Wait(notify) => {
-            notify.notified().await;
-            if let Some(v) = load().await {
-                record_cache_hit(kind);
-                return Ok(v);
-            }
-            // Cache wasn't populated (generator failed or caching
-            // disabled). Fall through and generate ourselves.
-            match inflight.acquire(key) {
-                InFlightHandle::Generate(g) => g,
-                InFlightHandle::Wait(_) => {
-                    // Extremely unlikely race; just generate without a
-                    // guard rather than looping.
-                    return generate().await;
-                }
-            }
-        }
-    };
-
-    let v = generate().await;
-    drop(guard);
-    v
+    let outcome = inflight.get(key);
+    let result = outcome
+        .get_or_init(|| async move { generate().await.map_err(Arc::new) })
+        .await;
+    result.clone().map_err(Error::Shared)
 }
 
 async fn load_or_generate_diffoscope(
@@ -1762,28 +1722,32 @@ mod tests {
         }
     }
 
-    #[test]
-    fn inflight_dedupes_and_wakes_waiters() {
+    #[tokio::test]
+    async fn inflight_dedupes_and_wakes_waiters() {
         let inflight = InFlight::default();
-        let key = (run_id("a"), run_id("b"));
-        let g = match inflight.acquire(key.clone()) {
-            InFlightHandle::Generate(g) => g,
-            InFlightHandle::Wait(_) => panic!("first acquire should generate"),
+        let calls = &std::sync::atomic::AtomicUsize::new(0);
+        let request = || {
+            load_or_generate(
+                &inflight,
+                "debdiff",
+                (run_id("a"), run_id("b")),
+                || async { None },
+                move || async move {
+                    calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    tokio::task::yield_now().await;
+                    Err::<Vec<u8>, _>(Error::DiffCommandTimeout("debdiff"))
+                },
+            )
         };
-        // Second concurrent acquire returns Wait.
-        let notify = match inflight.acquire(key.clone()) {
-            InFlightHandle::Wait(n) => n,
-            InFlightHandle::Generate(_) => panic!("second acquire should wait"),
-        };
-        // Dropping the guard fires notify_waiters and removes the entry.
-        drop(g);
-        assert_eq!(
-            Arc::strong_count(&notify),
-            1,
-            "map should have dropped its strong ref"
-        );
-        // A subsequent acquire generates again.
-        assert!(matches!(inflight.acquire(key), InFlightHandle::Generate(_)));
+        // Waiters get the error of the one generation, they do not retry.
+        let (a, b, c) = tokio::join!(request(), request(), request());
+        for result in [a, b, c] {
+            assert_eq!(result.unwrap_err().reason(), "diff-command-timeout");
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // A request after they are done generates again.
+        assert!(request().await.is_err());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     /// Tests for finding the runs to diff, against a real database.

@@ -67,6 +67,10 @@ pub enum Error {
 
     #[error(transparent)]
     Json(#[from] serde_json::Error),
+
+    /// The error of a diff generation that several requests waited on.
+    #[error(transparent)]
+    Shared(std::sync::Arc<Error>),
 }
 
 impl From<sqlx::Error> for Error {
@@ -110,6 +114,7 @@ impl Error {
             Error::Artifacts(_) => "artifact-error",
             Error::Io(_) => "internal-error",
             Error::Json(_) => "internal-error",
+            Error::Shared(e) => e.reason(),
         }
     }
 
@@ -152,6 +157,7 @@ impl Error {
             Error::Artifacts(_) => StatusCode::BAD_GATEWAY,
             Error::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
             Error::Json(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            Error::Shared(e) => e.status(),
         }
     }
 
@@ -164,6 +170,7 @@ impl Error {
             | Error::ArtifactsMissing(id)
             | Error::ArtifactRetrievalTimeout(id)
             | Error::ArtifactRetrievalFailed { run_id: id, .. } => Some(id.as_str()),
+            Error::Shared(e) => e.unavailable_run_id(),
             _ => None,
         }
     }
