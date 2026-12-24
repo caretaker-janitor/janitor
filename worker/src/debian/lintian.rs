@@ -1,12 +1,13 @@
 use log::debug;
 use serde_json;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, ExitStatus, Output};
 use std::str;
 
 #[derive(Debug)]
 pub enum Error {
     LintianFailed(std::io::Error),
+    LintianExited(ExitStatus, String),
     LintianOutputInvalid(String),
 }
 
@@ -14,6 +15,9 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match *self {
             Error::LintianFailed(ref e) => write!(f, "Lintian failed: {}", e),
+            Error::LintianExited(ref status, ref stderr) => {
+                write!(f, "Lintian failed ({}): {}", status, stderr)
+            }
             Error::LintianOutputInvalid(ref e) => write!(f, "Lintian output invalid: {}", e),
         }
     }
@@ -146,12 +150,42 @@ pub fn run_lintian(
         }
     };
 
-    parse_lintian_output(output_str).map_err(|e| Error::LintianOutputInvalid(e.to_string()))
+    parse_lintian_output(output_str).map_err(|e| {
+        // lintian also exits non-zero when it reports error tags, so only
+        // output that does not parse means that lintian itself failed.
+        if lintian_output.status.success() {
+            Error::LintianOutputInvalid(e.to_string())
+        } else {
+            Error::LintianExited(
+                lintian_output.status,
+                String::from_utf8_lossy(&lintian_output.stderr)
+                    .trim()
+                    .to_string(),
+            )
+        }
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "needs lintian"]
+    fn test_run_lintian_failed() {
+        let td = tempfile::tempdir().unwrap();
+        let err = run_lintian(
+            td.path(),
+            vec![Path::new("missing_1.0_amd64.changes")],
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::LintianExited(status, _) if !status.success()),
+            "{err}"
+        );
+    }
 
     #[test]
     fn test_parse_lintian_output() {
