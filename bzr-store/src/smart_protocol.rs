@@ -10,9 +10,8 @@
 //! 3. Serves the request from a [`ChrootServer`] rooted at the codebase
 //!    directory, the same jail `brz serve` uses, so `..` is clamped
 //!    to that directory. When a campaign (and role) is given, the
-//!    transport is cloned into the campaign/role sub-paths; the
-//!    directories are created with `ensure_base()` only on a
-//!    write-enabled request.
+//!    transport is cloned into the campaign/role sub-paths. Creating
+//!    those directories is left to the client, as `brz push` does.
 //! 4. When `allow_writes` is false, wraps the backing and jail
 //!    transports in `readonly+<url>` so writes are rejected at the
 //!    transport layer.
@@ -117,24 +116,11 @@ fn chrooted_exchange(
         transport = transport
             .clone(c)
             .map_err(|e| BzrError::Python(format!("transport.clone({}): {}", c, e)))?;
-        if allow_writes {
-            // ensure_base can fail if the parent is missing; log and
-            // continue, matching Python's `transport.ensure_base()`
-            // which also swallows a FileExists race.
-            if let Err(e) = transport.ensure_base() {
-                debug!("ensure_base({}): {}", c, e);
-            }
-        }
     }
     if let Some(r) = role {
         transport = transport
             .clone(r)
             .map_err(|e| BzrError::Python(format!("transport.clone({}): {}", r, e)))?;
-        if allow_writes {
-            if let Err(e) = transport.ensure_base() {
-                debug!("ensure_base({}): {}", r, e);
-            }
-        }
     }
 
     // The jail needs the same `readonly+` scheme as the backing transport.
@@ -385,12 +371,11 @@ mod tests {
     // reaches the write path without panicking. Complementary to the
     // anonymous test above — here we exercise `is_worker_request` +
     // `resolve_allow_writes` flowing through to the PyO3 handler with
-    // `allow_writes=true` (which means the `transport.ensure_base()` calls
-    // on the campaign/role sub-paths run, so the directory structure is
-    // created on disk).
+    // `allow_writes=true`, which creates the shared repo but leaves the
+    // campaign/role sub-paths to the client.
     test_with_database! {
         schema = Core;
-        async fn test_public_smart_protocol_worker_auth_creates_subpaths(test_db: TestDatabase) {
+        async fn test_public_smart_protocol_worker_auth_creates_shared_repo(test_db: TestDatabase) {
             seed_codebase(test_db.pool(), "foo").await;
             seed_worker(test_db.pool(), "alice", "s3cret").await;
 
@@ -407,15 +392,7 @@ mod tests {
             let resp = send(&public, req).await;
             assert_eq!(resp.status(), 200);
 
-            // With allow_writes=true the campaign/role transport sub-paths
-            // get created via `ensure_base()`. With the shared repo's layout
-            // that means `<tmp>/foo/campaign/main/` exists on disk.
-            let sub = tmp.path().join("foo").join("campaign").join("main");
-            assert!(
-                sub.exists(),
-                "expected write path to create {}",
-                sub.display()
-            );
+            assert_eq!(dir_names(&tmp.path().join("foo")), vec![".bzr"]);
         }
     }
 

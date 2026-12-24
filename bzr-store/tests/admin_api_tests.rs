@@ -231,8 +231,8 @@ test_with_database! {
         // Public app with no credentials should route to the readonly
         // transport path. The handler itself still answers 200
         // because the smart protocol handles the write-rejection
-        // in-band — but the campaign/role sub-paths must NOT be
-        // created on disk (ensure_base runs only when allow_writes).
+        // in-band, but the shared repository must NOT be created on
+        // disk (only a write request creates it).
         seed_codebase(test_db.pool(), "foo").await;
 
         let tmp = TempDir::new().unwrap();
@@ -247,11 +247,11 @@ test_with_database! {
         )
         .await;
         assert_eq!(resp.status(), 200);
-        // Without auth the campaign/main sub-path must not get
-        // created on disk — proves the readonly path is taken.
+        // Without auth the shared repository must not get created on
+        // disk, which proves the readonly path is taken.
         assert!(
-            !tmp.path().join("foo").join("campaign").join("main").exists(),
-            "readonly path should not have created campaign/main; it did"
+            !tmp.path().join("foo").exists(),
+            "readonly path should not have created foo; it did"
         );
     }
 }
@@ -276,7 +276,7 @@ test_with_database! {
         let resp = send(&public, req).await;
         assert_eq!(resp.status(), 200);
         assert!(
-            !tmp.path().join("foo").join("campaign").join("main").exists(),
+            !tmp.path().join("foo").exists(),
             "bogus auth must not get the write path"
         );
     }
