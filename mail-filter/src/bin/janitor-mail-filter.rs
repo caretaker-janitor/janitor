@@ -9,11 +9,7 @@ use reqwest::blocking::Client;
 
 #[derive(Parser)]
 struct Args {
-    #[clap(
-        short,
-        long,
-        default_value = "https://janitor.debian.net/api/refresh-proposal-status"
-    )]
+    #[clap(short, long)]
     refresh_url: String,
     #[clap(short, long, default_value = "/dev/stdin")]
     input: String,
@@ -67,6 +63,11 @@ mod tests {
     use axum::http::StatusCode;
     use axum::{routing::post, Form, Router};
     use std::collections::HashMap;
+
+    #[test]
+    fn test_refresh_url_required() {
+        assert!(Args::try_parse_from(["janitor-mail-filter"]).is_err());
+    }
 
     #[test]
     fn test_refresh_posts_form() {
