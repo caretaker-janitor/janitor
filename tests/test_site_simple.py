@@ -467,6 +467,7 @@ async def _start_provider(aiohttp_server, *, userinfo=None):
     async def handle_token(request):
         form = await request.post()
         assert (form["grant_type"], form["code"]) == ("authorization_code", "authcode")
+        assert form["code_verifier"] == "myverifier"
         return web.json_response(
             {
                 "token_type": "Bearer",
@@ -521,6 +522,12 @@ async def test_oauth_callback_without_state(
     client = await _openid_site(aiohttp_client, database_location, provider)
     resp = await client.get("/oauth/callback", params={"code": "some-code"})
     assert (resp.status, await resp.text()) == (400, "state variable mismatch")
+    resp = await client.get(
+        "/oauth/callback",
+        params={"code": "authcode", "state": "mystate"},
+        cookies={"state": "mystate"},
+    )
+    assert (resp.status, await resp.text()) == (400, "state variable mismatch")
 
 
 async def test_login_link_with_provider(
@@ -553,6 +560,12 @@ async def test_login_redirects_to_provider(
         "response_type": "code",
         "scope": "openid email profile",
         "state": resp.cookies["state"].value,
+        "code_challenge": base64.urlsafe_b64encode(
+            hashlib.sha256(resp.cookies["code_verifier"].value.encode()).digest()
+        )
+        .rstrip(b"=")
+        .decode(),
+        "code_challenge_method": "S256",
     }
 
 
@@ -614,7 +627,7 @@ async def _callback(client, **cookies):
     return await client.get(
         "/oauth/callback",
         params={"code": "authcode", "state": "mystate"},
-        cookies={"state": "mystate", **cookies},
+        cookies={"state": "mystate", "code_verifier": "myverifier", **cookies},
         allow_redirects=False,
     )
 
@@ -899,6 +912,9 @@ async def test_oauth_callback_clears_state_cookie_with_matching_path(
         "/oauth/callback",
         "0",
     )
+    verifier = resp.cookies["code_verifier"]
+    assert verifier["path"] == "/oauth/callback"
+    assert verifier["max-age"] == "0"
 
 
 ALICE = {"name": "Alice", "email": "alice@example.com", "groups": []}
