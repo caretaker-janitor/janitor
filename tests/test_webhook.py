@@ -18,7 +18,10 @@ import asyncio
 import logging
 
 from aiohttp import ClientSession, web
+from breezy.branch import Branch
 from breezy.controldir import ControlDir
+from breezy.plugins.gitea.forge import Gitea
+from breezy.transport import get_transport
 
 from janitor.site import webhook
 
@@ -49,6 +52,41 @@ async def test_main_tries_each_codebase_with_a_branch(aiohttp_server, caplog, tm
 
     assert requests == ["/codebases"]
     assert caplog.messages == [f"Ignoring branch with unknown forge: {branch.user_url}"]
+
+
+async def test_subscribe_webhook_gitea_adds_the_hook_once(aiohttp_server, tmp_path):
+    (tmp_path / "owner").mkdir()
+    ControlDir.create_branch_convenience(str(tmp_path / "owner" / "repo"))
+    hooks = []
+
+    async def handle_list_hooks(request):
+        return web.json_response(hooks)
+
+    async def handle_create_hook(request):
+        hooks.append(await request.json())
+        return web.json_response(hooks[-1], status=201)
+
+    app = web.Application()
+    app.router.add_get("/api/v1/repos/owner/repo/hooks", handle_list_hooks)
+    app.router.add_post("/api/v1/repos/owner/repo/hooks", handle_create_hook)
+    app.router.add_static("/owner", tmp_path / "owner")
+    server = await aiohttp_server(app)
+
+    def subscribe():
+        branch = Branch.open(str(server.make_url("/owner/repo")))
+        gitea = Gitea(get_transport(str(server.make_url("/"))), "token")
+        return webhook.subscribe_webhook_gitea(branch, gitea, "http://callback")
+
+    assert await asyncio.to_thread(subscribe)
+    assert await asyncio.to_thread(subscribe)
+    assert hooks == [
+        {
+            "type": "gitea",
+            "active": True,
+            "events": ["push"],
+            "config": {"url": "http://callback", "content_type": "json"},
+        }
+    ]
 
 
 async def test_get_codebases_by_change_queries_runner(aiohttp_server):

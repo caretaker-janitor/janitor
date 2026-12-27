@@ -73,7 +73,7 @@ dependencies = [
     # line until the project drops 3.9.
     "opentelemetry-instrumentation-aiohttp-client<0.63b0",
     "opentelemetry-instrumentation-aiohttp-server<0.63b0",
-    "breezy[git,launchpad,workspace]<4",
+    "breezy[git,launchpad,workspace]>=3.4,<4",
     #"gpg", # Using python3-gpg instead ~ https://github.com/jelmer/janitor/issues/931
     "jinja2",
     "pygments",

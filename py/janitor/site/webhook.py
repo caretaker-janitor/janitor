@@ -95,7 +95,39 @@ def subscribe_webhook_gitlab(branch, gitlab, callback_url):
     return True
 
 
+def subscribe_webhook_gitea(branch, gitea, callback_url):
+    from breezy.plugins.gitea.forge import parse_gitea_branch_url
+
+    (host, repo_name, branch_name) = parse_gitea_branch_url(branch)
+
+    path = f"repos/{repo_name}/hooks"
+
+    # Gitea adds another hook for each POST with the same URL.
+    for hook in gitea._list_paged(path):
+        if hook["config"]["url"] == callback_url:
+            return True
+
+    data = {
+        "type": "gitea",
+        "active": True,
+        "events": ["push"],
+        "config": {"url": callback_url, "content_type": "json"},
+    }
+
+    response = gitea._api_json_request("POST", path, data)
+    if response.status not in (200, 201):
+        logging.warning(
+            "Unable to subscribe to %s: %d %s",
+            repo_name,
+            response.status,
+            response.text,
+        )
+        return False
+    return True
+
+
 def subscribe_webhook(branch, callback_url):
+    from breezy.plugins.gitea.forge import Gitea
     from breezy.plugins.github.forge import GitHub
     from breezy.plugins.gitlab.forge import GitLab
 
@@ -105,6 +137,8 @@ def subscribe_webhook(branch, callback_url):
         return subscribe_webhook_github(branch, forge, callback_url)
     elif isinstance(forge, GitLab):
         return subscribe_webhook_gitlab(branch, forge, callback_url)
+    elif isinstance(forge, Gitea):
+        return subscribe_webhook_gitea(branch, forge, callback_url)
     else:
         raise UnsupportedForge(branch)
 

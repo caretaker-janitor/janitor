@@ -169,7 +169,7 @@ then Gitea. Set the Target URL to `$WEBHOOK_URL` and pick "Push Events" under
 Trigger On.
 
 `janitor.site.webhook` adds the webhook to every codebase's repository on
-GitHub or GitLab at once:
+GitHub, GitLab or Gitea at once:
 
 ```console
 $ python3 -m janitor.site.webhook --runner-url http://localhost:9911 $WEBHOOK_URL
