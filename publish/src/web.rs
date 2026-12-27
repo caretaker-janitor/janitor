@@ -380,7 +380,8 @@ pub struct PublishReadyResponse {
 struct PublishReadyQuery {
     /// Only include runs for this campaign.
     campaign: Option<Campaign>,
-    /// Only include runs with this `publish_status`.
+    /// Only include runs with this `publish_status`. Without it,
+    /// rejected and ignored runs are left out.
     publish_status: Option<String>,
 }
 
@@ -418,6 +419,9 @@ async fn list_publish_ready(
     if params.publish_status.is_some() {
         idx += 1;
         query.push_str(&format!(" AND publish_status::text = ${}", idx));
+    } else {
+        // The publisher never publishes these.
+        query.push_str(" AND publish_status NOT IN ('rejected', 'ignored')");
     }
     query.push_str(" ORDER BY codebase ASC");
 

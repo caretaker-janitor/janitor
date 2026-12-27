@@ -1474,10 +1474,22 @@ test_with_database! {
     async fn publish_ready_lists_rows_ordered_by_codebase(test_db: TestDatabase) {
         seed_publish_ready_row(test_db.pool(), "beta", "lintian-fixes", "run-beta", "rev-beta").await;
         seed_publish_ready_row(test_db.pool(), "alpha", "other-campaign", "run-alpha", "rev-alpha").await;
+        // Rejected and ignored runs are never published.
+        seed_publish_ready_row(test_db.pool(), "gamma", "lintian-fixes", "run-gamma", "rev-gamma").await;
+        seed_publish_ready_row(test_db.pool(), "delta", "lintian-fixes", "run-delta", "rev-delta").await;
+        sqlx::query(
+            "UPDATE run SET publish_status = CASE id
+                 WHEN 'run-gamma' THEN 'rejected'::publish_status
+                 ELSE 'ignored'::publish_status END
+             WHERE id IN ('run-gamma', 'run-delta')",
+        )
+        .execute(test_db.pool())
+        .await
+        .unwrap();
 
         let app = build_app(test_db.pool().clone()).await;
 
-        // No filters: both rows, ordered by codebase ASC.
+        // No filters: the two runs that can still be published, ordered by codebase ASC.
         let (status, body) = get_json(app.clone(), "/publish-ready").await;
         assert_eq!(status, StatusCode::OK);
         let runs = body["runs"].as_array().unwrap();
@@ -1501,9 +1513,16 @@ test_with_database! {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["runs"].as_array().unwrap().len(), 0);
 
-        let (status, body) = get_json(app, "/publish-ready?publish_status=unknown").await;
+        let (status, body) = get_json(app.clone(), "/publish-ready?publish_status=unknown").await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["runs"].as_array().unwrap().len(), 2);
+
+        // Asking for a status still lists rejected runs.
+        let (status, body) = get_json(app, "/publish-ready?publish_status=rejected").await;
+        assert_eq!(status, StatusCode::OK);
+        let runs = body["runs"].as_array().unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0]["id"], "run-gamma");
     }
 }
 
