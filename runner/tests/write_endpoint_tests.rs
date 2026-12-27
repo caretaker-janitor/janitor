@@ -1855,7 +1855,7 @@ async fn get_active_runs_returns_empty_array_when_idle() {
 /// `queue_wait_time`.
 #[tokio::test]
 async fn post_schedule_returns_queue_position() {
-    let Some((app, state)) = setup().await else {
+    let Some((app, state)) = setup_with_campaign().await else {
         eprintln!("skipping: no test resources");
         return;
     };
@@ -1883,7 +1883,7 @@ async fn post_schedule_returns_queue_position() {
         .header("content-type", "application/json")
         .body(Body::from(body.to_string()))
         .unwrap();
-    let response = app.oneshot(req).await.unwrap();
+    let response = app.clone().oneshot(req).await.unwrap();
 
     assert_eq!(response.status(), StatusCode::OK);
     let body = get_body(response).await;
@@ -1901,6 +1901,49 @@ async fn post_schedule_returns_queue_position() {
             body.get(key).is_some(),
             "response must include `{key}`, got {body}"
         );
+    }
+
+    // -1e300 and 9.3e18 do not fit a bigint. The first 9e18 moves the
+    // item to a priority of about 9e18, so the second one takes the
+    // priority past the range of a bigint.
+    for (body, status, reason) in [
+        (
+            json!({"codebase": "no-such-codebase", "campaign": "test-campaign"}),
+            StatusCode::NOT_FOUND,
+            Some("Codebase not found"),
+        ),
+        (
+            json!({"codebase": "sched-pos-cb", "campaign": "test-campaign", "offset": -1e300}),
+            StatusCode::BAD_REQUEST,
+            Some("Offset out of range"),
+        ),
+        (
+            json!({"codebase": "sched-pos-cb", "campaign": "test-campaign", "offset": 9.3e18}),
+            StatusCode::BAD_REQUEST,
+            Some("Offset out of range"),
+        ),
+        (
+            json!({"codebase": "sched-pos-cb", "campaign": "test-campaign", "offset": 9e18}),
+            StatusCode::OK,
+            None,
+        ),
+        (
+            json!({"codebase": "sched-pos-cb", "campaign": "test-campaign", "offset": 9e18}),
+            StatusCode::BAD_REQUEST,
+            Some("Offset out of range"),
+        ),
+    ] {
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/schedule")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let response = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(response.status(), status, "{body}");
+        if let Some(reason) = reason {
+            assert_eq!(get_body(response).await["reason"], reason);
+        }
     }
 }
 
