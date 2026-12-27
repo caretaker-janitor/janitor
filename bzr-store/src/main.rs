@@ -133,7 +133,11 @@ async fn main() -> Result<()> {
     ] {
         let listener = tokio::net::TcpListener::bind(addr).await?;
         info!("{} server listening on {}", name, addr);
-        servers.spawn(async move { axum::serve(listener, app).await });
+        servers.spawn(async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async { tokio::signal::ctrl_c().await.unwrap() })
+                .await
+        });
     }
     while let Some(res) = servers.join_next().await {
         res??;

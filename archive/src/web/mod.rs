@@ -254,7 +254,8 @@ impl ArchiveWebService {
             )
     }
 
-    /// Serve all routes on `bind_address` and only the public ones on `public_bind_address`.
+    /// Serve all routes on `bind_address` and only the public ones on
+    /// `public_bind_address`, until Ctrl-C.
     pub async fn serve(&self, bind_address: &str, public_bind_address: &str) -> ArchiveResult<()> {
         let listener = bind(bind_address).await?;
         let public_listener = bind(public_bind_address).await?;
@@ -263,8 +264,10 @@ impl ArchiveWebService {
         info!("Public archive listening on {}", public_bind_address);
 
         tokio::try_join!(
-            axum::serve(listener, self.router()),
-            axum::serve(public_listener, self.public_router()),
+            axum::serve(listener, self.router())
+                .with_graceful_shutdown(async { tokio::signal::ctrl_c().await.unwrap() }),
+            axum::serve(public_listener, self.public_router())
+                .with_graceful_shutdown(async { tokio::signal::ctrl_c().await.unwrap() }),
         )
         .map_err(|e| ArchiveError::InvalidConfiguration(format!("Server error: {}", e)))?;
 

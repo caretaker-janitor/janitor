@@ -181,11 +181,13 @@ async fn main() -> Result<()> {
 
     let admin_listener = TcpListener::bind(&admin_addr).await?;
     info!("Admin server listening on {}", admin_addr);
-    let admin_server = axum::serve(admin_listener, admin_app);
+    let admin_server = axum::serve(admin_listener, admin_app)
+        .with_graceful_shutdown(async { tokio::signal::ctrl_c().await.unwrap() });
 
     let public_listener = TcpListener::bind(&public_addr).await?;
     info!("Public server listening on {}", public_addr);
-    let public_server = axum::serve(public_listener, public_app);
+    let public_server = axum::serve(public_listener, public_app)
+        .with_graceful_shutdown(async { tokio::signal::ctrl_c().await.unwrap() });
 
     tokio::try_join!(admin_server, public_server)?;
     Ok(())
