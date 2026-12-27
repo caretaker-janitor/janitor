@@ -56,6 +56,7 @@ from . import (
 )
 from .api_tokens import api_token_middleware
 from .common import fetch_run_detail, render_template_for_request
+from .openid import without_session
 from .setup import setup_postgres
 
 routes = web.RouteTableDef()
@@ -482,6 +483,7 @@ async def handle_run_logs(request):
     responses={"200": {"description": "the log file"}},
 )
 @routes.get("/run/{run_id}/logs/{filename}", name="run-log-file")
+@without_session
 async def handle_run_log_file(request):
     return await serve_run_log(
         request, request.match_info["run_id"], request.match_info["filename"]

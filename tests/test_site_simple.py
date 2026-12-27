@@ -34,6 +34,7 @@ from yarl import URL
 
 from janitor import utcnow
 from janitor.config import read_string as read_config_string
+from janitor.site.openid import uses_session
 from janitor.site.pkg import generate_done_list
 from janitor.site.simple import create_app, handle_repo_list, main_async
 from janitor.vcs import RemoteBzrVcsManager, RemoteGitVcsManager
@@ -933,6 +934,31 @@ async def test_logout_without_session_cookie_still_redirects(
     resp = await client.post("/logout", allow_redirects=False)
     assert resp.status == 302
     assert resp.headers["Location"] == "/"
+
+
+async def test_session_looked_up_only_where_used():
+    _private_app, app = await create_app(config=create_config(), redis=FakeRedis())
+
+    async def looks_up_session(path):
+        match_info = await app.router.resolve(make_mocked_request("GET", path))
+        return uses_session(match_info)
+
+    paths = [
+        "/lintian-fixes/candidates",
+        "/api/run/run-1",
+        "/_static/janitor.css",
+        "/_static/images/datatables/sort_asc.png",
+        "/ws/notifications",
+        "/api/run/run-1/logs/build.log",
+    ]
+    assert {path: await looks_up_session(path) for path in paths} == {
+        "/lintian-fixes/candidates": True,
+        "/api/run/run-1": True,
+        "/_static/janitor.css": False,
+        "/_static/images/datatables/sort_asc.png": False,
+        "/ws/notifications": False,
+        "/api/run/run-1/logs/build.log": False,
+    }
 
 
 def _fingerprints_of(exported):

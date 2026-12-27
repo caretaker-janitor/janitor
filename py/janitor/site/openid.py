@@ -75,10 +75,26 @@ def _oauth2_client_setting(request, name):
     return value
 
 
+def without_session(handler):
+    """Mark a handler that never reads request["user"].
+
+    openid_middleware does not look up the session for it.
+    """
+    handler.uses_session = False
+    return handler
+
+
+def uses_session(match_info) -> bool:
+    """Whether the handler of a matched route may read request["user"]."""
+    if isinstance(match_info.route.resource, web.StaticResource):
+        return False
+    return getattr(match_info.handler, "uses_session", True)
+
+
 @web.middleware
 async def openid_middleware(request, handler):
     session_id = request.cookies.get("session_id")
-    if session_id is not None:
+    if session_id is not None and uses_session(request.match_info):
         async with request.app.database.acquire() as conn:
             userinfo = await conn.fetchval(
                 "SELECT userinfo FROM site_session WHERE id = $1", session_id

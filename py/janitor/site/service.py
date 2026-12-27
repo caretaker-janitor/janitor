@@ -31,6 +31,7 @@ from aiohttp_openmetrics import metrics, metrics_middleware
 from .. import state
 from ..config import Config, read_config
 from . import DEFAULT_SITE_TITLE
+from .openid import without_session
 
 private_routes = web.RouteTableDef()
 
@@ -69,7 +70,7 @@ def setup_static(app: web.Application, *, minified: bool = False) -> None:
     for entry in os.scandir(os.path.join(os.path.dirname(__file__), "_static")):
         app.router.add_get(
             f"/_static/{entry.name}",
-            functools.partial(handle_static_file, entry.path),
+            without_session(functools.partial(handle_static_file, entry.path)),
         )
     app.router.add_static(
         "/_static/images/datatables", "/usr/share/javascript/jquery-datatables/images"
@@ -94,8 +95,10 @@ def setup_static(app: web.Application, *, minified: bool = False) -> None:
             continue
         app.router.add_get(
             f"/_static/{name}.{kind}",
-            functools.partial(
-                handle_static_file, f"{basepath}.{minified_prefix}{kind}"
+            without_session(
+                functools.partial(
+                    handle_static_file, f"{basepath}.{minified_prefix}{kind}"
+                )
             ),
         )
     app.router.add_static(

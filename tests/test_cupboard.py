@@ -53,6 +53,7 @@ from janitor.site.cupboard import (
 from janitor.site.cupboard.api import create_app as create_api_app
 from janitor.site.cupboard.main import create_public_app, main_async
 from janitor.site.cupboard.queue import write_queue
+from janitor.site.openid import uses_session
 from janitor.site.pkg import primary_log_for_failure_stage, read_log
 
 from .conftest import _insert_codebase, _insert_run
@@ -1391,3 +1392,20 @@ async def test_service_follows_runner_status(
             await asyncio.sleep(0.01)
         assert client.app["runner_status"] == {"processing": [{"worker_link": None}]}
         await client.close()
+
+
+async def test_session_looked_up_only_where_used():
+    app = create_public_app(
+        read_config_string('campaign { name: "lintian-fixes" }'),
+        publisher_url=None,
+        runner_url="http://localhost:9911/",
+        differ_url="http://localhost:9920/",
+        redis=FakeRedis(),
+    )
+
+    async def looks_up_session(path):
+        match_info = await app.router.resolve(make_mocked_request("GET", path))
+        return uses_session(match_info)
+
+    assert await looks_up_session("/cupboard/")
+    assert not await looks_up_session("/cupboard/api/active-runs/run-1/log/worker.log")

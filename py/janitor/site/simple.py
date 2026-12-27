@@ -39,7 +39,7 @@ from ..vcs import VcsManager, get_vcs_managers_from_config
 from . import DEFAULT_SITE_TITLE, TEMPLATE_ENV, read_run_log, template_loader
 from .api_tokens import setup_api_tokens
 from .common import html_template, log_response, render_template_for_request
-from .openid import setup_openid
+from .openid import setup_openid, without_session
 from .pubsub import Topic, pubsub_handler
 from .service import (
     add_service_arguments,
@@ -501,7 +501,9 @@ async def create_app(
     app["topic_notifications"] = Topic("notifications")
     app.router.add_get(
         "/ws/notifications",
-        functools.partial(pubsub_handler, app["topic_notifications"]),  # type: ignore
+        without_session(
+            functools.partial(pubsub_handler, app["topic_notifications"])  # type: ignore
+        ),
         name="ws-notifications",
     )
 

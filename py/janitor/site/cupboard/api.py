@@ -64,6 +64,7 @@ from ..api import (
 )
 from ..api_tokens import api_token_middleware
 from ..common import MAX_PSQL_BIGINT, render_template_for_request
+from ..openid import without_session
 from ..setup import setup_postgres
 
 routes = web.RouteTableDef()
@@ -797,6 +798,7 @@ async def handle_runner_kill(request):
     responses={"200": {"description": "the log file"}},
 )
 @routes.get("/active-runs/{run_id}/log/{filename}", name="run-log")
+@without_session
 async def handle_runner_log(request):
     run_id = request.match_info["run_id"]
     filename = request.match_info["filename"]
