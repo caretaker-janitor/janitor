@@ -795,6 +795,7 @@ pub fn run_worker(
     metadata.description = changer_result.description();
 
     let mut result_branches = vec![];
+    let mut unchanged_main_branch = None;
     for (name, base_revision, revision) in ws.changed_branches() {
         let role = match roles.get(&name) {
             Some(role) => role,
@@ -804,6 +805,9 @@ pub fn run_worker(
             }
         };
         if base_revision == revision {
+            if force_build && role == "main" {
+                unchanged_main_branch = Some((role.clone(), name, base_revision, revision));
+            }
             continue;
         }
         result_branches.push((role.clone(), name, base_revision, revision));
@@ -846,13 +850,21 @@ pub fn run_worker(
         }
     };
 
+    // Git store HEAD is control/main, so push the main branch of a forced
+    // build even when unchanged. With nothing to publish, it is not recorded.
+    let pushed_branches = result_branches
+        .iter()
+        .cloned()
+        .chain(unchanged_main_branch)
+        .collect::<Vec<_>>();
+
     crate::vcs::import_branches(
         vcs_type,
         target_repo_url,
         &ws.local_tree().branch(),
         campaign,
         run_id,
-        &result_branches,
+        &pushed_branches,
         changer_result.tags(),
         false,
         possible_transports,
@@ -893,7 +905,7 @@ pub fn run_worker(
         &ws.local_tree().branch(),
         campaign,
         run_id,
-        &result_branches,
+        &pushed_branches,
         changer_result.tags(),
         true,
         possible_transports,
@@ -1609,6 +1621,83 @@ check:
         assert_eq!(failure.stage, vec!["result-push".to_string()]);
         assert_eq!(metadata.branches, vec![]);
         assert_eq!(metadata.tags, vec![]);
+        std::mem::drop(env);
+    }
+
+    #[serial]
+    #[test]
+    fn test_run_worker_force_build_unchanged_git() {
+        test_run_worker_force_build_unchanged(VcsType::Git);
+    }
+
+    #[serial]
+    #[test]
+    fn test_run_worker_force_build_unchanged_bzr() {
+        test_run_worker_force_build_unchanged(VcsType::Bzr);
+    }
+
+    fn test_run_worker_force_build_unchanged(vcs_type: VcsType) {
+        let env = breezyshim::testing::TestEnv::new();
+        let tmp_path = env.working_dir.as_path();
+        let wt = breezyshim::controldir::create_standalone_workingtree(
+            &tmp_path.join("main"),
+            vcs_type.to_string().as_str(),
+        )
+        .unwrap();
+        std::fs::write(
+            tmp_path.join("main").join("Makefile"),
+            "all:\n\ntest:\n\ncheck:\n",
+        )
+        .unwrap();
+        wt.add(&[Path::new("Makefile")]).unwrap();
+        let revid = wt.build_commit().message("Add makefile").commit().unwrap();
+        std::fs::create_dir(tmp_path.join("target")).unwrap();
+        let output_dir = tmp_path.join("output");
+        std::fs::create_dir(&output_dir).unwrap();
+        let mut metadata = Metadata::default();
+        run_worker(
+            &CodebaseName::new("mycodebase").unwrap(),
+            &Campaign::new("control").unwrap(),
+            Some(&wt.branch().get_user_url()),
+            &RunId::new("run-id").unwrap(),
+            &serde_json::json!({
+                "chroot": serde_json::Value::Null,
+                "dep_server_url": serde_json::Value::Null,
+            }),
+            HashMap::new(),
+            "true",
+            &output_dir,
+            &mut metadata,
+            &Url::from_directory_path(tmp_path.join("target")).unwrap(),
+            "foo",
+            "generic",
+            Some(vcs_type),
+            Path::new(""),
+            None,
+            None,
+            None,
+            None,
+            &mut None,
+            Some(true),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(metadata.branches, vec![]);
+        let b = match vcs_type {
+            VcsType::Git => controldir::open(tmp_path.join("target").as_path(), None)
+                .unwrap()
+                .open_branch(Some("control/main"))
+                .unwrap(),
+            VcsType::Bzr => controldir::open(tmp_path.join("target/control").as_path(), None)
+                .unwrap()
+                .open_branch(None)
+                .unwrap(),
+            other => unreachable!("test only parameterizes over git/bzr, got {other:?}"),
+        };
+        assert_eq!(b.last_revision(), revid);
         std::mem::drop(env);
     }
 
