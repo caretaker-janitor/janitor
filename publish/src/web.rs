@@ -1804,38 +1804,39 @@ async fn get_credentials(State(state): State<Arc<AppState>>) -> Response {
 
 // Health and ready handlers are now provided by shared_web module
 
-/// Re-fetch a stale merge-proposal URL to discover whether it has
-/// moved (`update_canonical_url`) or disappeared
-/// (`delete_proposal_info`). Other status codes are logged and ignored.
+/// Look a stale merge proposal up on its forge, with the publisher's
+/// forge credentials, to discover whether it has moved
+/// (`update_canonical_url`) or is gone (`delete_proposal_info`).
 /// Reused by `queue::check_stragglers`.
 pub(crate) async fn check_straggler(
     proposal_info_manager: &crate::proposal_info::ProposalInfoManager,
     url: &url::Url,
 ) {
-    let resp = match reqwest::get(url.to_string()).await {
-        Ok(resp) => resp,
-        Err(e) => {
-            log::warn!("Got error loading straggler {}: {}", url, e);
-            return;
-        }
-    };
-
-    let status = resp.status();
-    if status == reqwest::StatusCode::OK {
-        if resp.url() != url {
-            if let Err(e) = proposal_info_manager
-                .update_canonical_url(url, resp.url())
-                .await
-            {
-                log::warn!("update_canonical_url failed for {}: {}", url, e);
+    let lookup_url = url.clone();
+    // get_proposal_by_url is a blocking PyO3 call.
+    let lookup = tokio::task::spawn_blocking(move || {
+        breezyshim::forge::get_proposal_by_url(&lookup_url)?.url()
+    })
+    .await;
+    match lookup {
+        Ok(Ok(canonical_url)) => {
+            if &canonical_url != url {
+                if let Err(e) = proposal_info_manager
+                    .update_canonical_url(url, &canonical_url)
+                    .await
+                {
+                    log::warn!("update_canonical_url failed for {}: {}", url, e);
+                }
             }
         }
-    } else if status == reqwest::StatusCode::NOT_FOUND {
-        if let Err(e) = proposal_info_manager.delete_proposal_info(url).await {
-            log::warn!("delete_proposal_info failed for {}: {}", url, e);
+        Ok(Err(BrzError::UnexpectedHttpStatus { code: 404, .. }))
+        | Ok(Err(BrzError::NoSuchProject(_))) => {
+            if let Err(e) = proposal_info_manager.delete_proposal_info(url).await {
+                log::warn!("delete_proposal_info failed for {}: {}", url, e);
+            }
         }
-    } else {
-        log::warn!("Got status {} loading straggler {}", status.as_u16(), url);
+        Ok(Err(e)) => log::warn!("Got error loading straggler {}: {}", url, e),
+        Err(e) => log::error!("Task join error checking straggler {}: {}", url, e),
     }
 }
 

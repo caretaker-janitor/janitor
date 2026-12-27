@@ -3,6 +3,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use breezyshim::error::Error as BrzError;
 use janitor::{test_utils::TestDatabase, test_with_database};
 use janitor_publish::rate_limiter::{FixedRateLimiter, RateLimiter};
 use janitor_publish::web::{
@@ -1745,7 +1746,11 @@ const FAKE_FORGE_PY: &std::ffi::CStr = cr#"
 from breezy.forge import UnsupportedForge, forges
 
 
-def register(forge_hostname, description_format):
+def register(forge_hostname, description_format, proposals):
+    class FakeProposal:
+        def __init__(self, url):
+            self.url = url
+
     class FakeForge:
         merge_proposal_description_format = description_format
 
@@ -1760,7 +1765,11 @@ def register(forge_hostname, description_format):
             return cls()
 
         def get_proposal_by_url(self, url):
-            raise UnsupportedForge(url)
+            if url not in proposals:
+                raise UnsupportedForge(url)
+            if isinstance(proposals[url], Exception):
+                raise proposals[url]
+            return FakeProposal(proposals[url])
 
     forges.register(forge_hostname, FakeForge)
 
@@ -1792,10 +1801,24 @@ impl Drop for FakeForgeGuard {
 }
 
 /// Register a forge for `hostname` until the returned guard is dropped.
-fn register_fake_forge(hostname: &str, description_format: &str) -> FakeForgeGuard {
+/// Its `get_proposal_by_url` answers from `proposals`: an `Ok` is the
+/// proposal's URL, an `Err` is raised.
+fn register_fake_forge(
+    hostname: &str,
+    description_format: &str,
+    proposals: Vec<(url::Url, Result<url::Url, BrzError>)>,
+) -> FakeForgeGuard {
     use pyo3::prelude::*;
 
     Python::attach(|py| {
+        let py_proposals = pyo3::types::PyDict::new(py);
+        for (url, answer) in proposals {
+            match answer {
+                Ok(proposal_url) => py_proposals.set_item(url.as_str(), proposal_url.as_str()),
+                Err(e) => py_proposals.set_item(url.as_str(), PyErr::from(e).into_value(py)),
+            }
+            .unwrap();
+        }
         PyModule::from_code(
             py,
             FAKE_FORGE_PY,
@@ -1805,7 +1828,7 @@ fn register_fake_forge(hostname: &str, description_format: &str) -> FakeForgeGua
         .unwrap()
         .getattr("register")
         .unwrap()
-        .call1((hostname, description_format))
+        .call1((hostname, description_format, py_proposals))
         .unwrap();
     });
     FakeForgeGuard(hostname.to_string())
@@ -1898,7 +1921,7 @@ test_with_database! {
             ),
         ] {
             let hostname = format!("{format}.invalid");
-            let _forge = register_fake_forge(&hostname, format);
+            let _forge = register_fake_forge(&hostname, format, vec![]);
             sqlx::query("UPDATE run SET target_branch_url = $1 WHERE id = 'run-1'")
                 .bind(format!("https://{hostname}/cb-1"))
                 .execute(test_db.pool())
@@ -1927,6 +1950,52 @@ test_with_database! {
             serde_json::from_value::<ErrorResponse>(body).unwrap(),
             ErrorResponse::new("Forge unsupported: unknown.").with_code("hoster-unsupported")
         );
+    }
+}
+
+test_with_database! {
+    schema = Core;
+    async fn check_stragglers_looks_proposals_up_on_their_forge(test_db: TestDatabase) {
+        breezyshim::init();
+        let url = |n: u32| -> url::Url {
+            format!("https://stragglers.invalid/o/r/pull/{n}")
+                .parse()
+                .unwrap()
+        };
+        let http_status = |code: u16| BrzError::UnexpectedHttpStatus {
+            url: url(0),
+            code,
+            extra: None,
+            headers: HashMap::new(),
+        };
+        let _forge = register_fake_forge(
+            "stragglers.invalid",
+            "markdown",
+            vec![
+                (url(1), Ok(url(1))),
+                (url(2), Ok(url(20))),
+                (url(3), Err(http_status(404))),
+                (url(4), Err(BrzError::NoSuchProject("o/r".to_string()))),
+                (url(5), Err(http_status(403))),
+            ],
+        );
+        for n in 1..=5 {
+            sqlx::query("INSERT INTO merge_proposal (url, status) VALUES ($1, 'open')")
+                .bind(url(n).as_str())
+                .execute(test_db.pool())
+                .await
+                .unwrap();
+        }
+
+        janitor_publish::queue::check_stragglers(test_db.pool(), None)
+            .await
+            .unwrap();
+
+        let urls: Vec<String> = sqlx::query_scalar("SELECT url FROM merge_proposal ORDER BY url")
+            .fetch_all(test_db.pool())
+            .await
+            .unwrap();
+        assert_eq!(urls, [1, 20, 5].map(|n| url(n).to_string()));
     }
 }
 
