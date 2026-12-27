@@ -121,6 +121,11 @@ async fn main() -> Result<(), i32> {
     args.logging.init();
     janitor_publish::metrics::install();
 
+    janitor_publish::set_socket_timeout(std::time::Duration::from_secs(60)).map_err(|e| {
+        log::error!("Failed to set the socket timeout: {}", e);
+        1
+    })?;
+
     // Load the forge connectors before any publish attempt. They live
     // on BRZ_PLUGIN_PATH rather than in breezy's built-in submodules,
     // so without this get_forge answers UnsupportedForge and every push

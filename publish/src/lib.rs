@@ -50,6 +50,18 @@ pub use crate::redis::RedisConnectionManager;
 // Import pyo3 for PyErr
 use pyo3::{exceptions::PyRuntimeError, PyErr};
 
+/// Give Python sockets opened after this call a default timeout.
+///
+/// Breezy's HTTP transport and dulwich's git:// client set none of their own.
+pub fn set_socket_timeout(timeout: std::time::Duration) -> pyo3::PyResult<()> {
+    use pyo3::prelude::*;
+    Python::attach(|py| {
+        py.import("socket")?
+            .call_method1("setdefaulttimeout", (timeout.as_secs_f64(),))?;
+        Ok(())
+    })
+}
+
 /// Generate a fresh publish id.
 pub fn new_publish_id() -> PublishId {
     PublishId::new(uuid::Uuid::new_v4().to_string()).expect("a UUID is a valid publish id")
