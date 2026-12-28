@@ -33,6 +33,7 @@ struct QueueRowJoined {
     vcs_type: Option<String>,
     branch_url: Option<String>,
     subpath: Option<String>,
+    queue_version: i64,
 }
 
 /// Wire-shape of a `run` row for the detail endpoint. Decoded from
@@ -151,9 +152,15 @@ impl QueueRowJoined {
                 branch_url: self.branch_url,
                 subpath: self.subpath,
             },
+            queue_version: self.queue_version,
         }
     }
 }
+
+/// Delete the queue entry of a finished run, unless it was scheduled
+/// again while the run was in progress (see `RunnerDatabase::finish_run`).
+const DELETE_FINISHED_QUEUE_ITEM: &str =
+    "DELETE FROM queue WHERE id = $1 AND ($2::bigint IS NULL OR xmin::text::bigint = $2)";
 
 /// Value stored per queue id in the `assigned-queue-items` Redis hash.
 #[derive(Serialize, Deserialize)]
@@ -179,6 +186,9 @@ pub enum FinishOutcome {
     /// A row with this `run_id` already exists. The worker is retrying
     /// a finish whose previous response was dropped; it should stop.
     AlreadyStored,
+    /// Like `Stored`, but the queue entry was scheduled again while the
+    /// run was in progress, so it was kept for the next run.
+    Requeued,
 }
 
 /// Database manager for runner operations using shared infrastructure.
@@ -745,6 +755,11 @@ INSERT INTO run (
     /// row when present, and delete the corresponding queue entry --
     /// all in a single transaction.
     ///
+    /// `queue_version` is the `xmin` the queue entry had when the run was
+    /// assigned. An entry that changed since, because it was scheduled
+    /// again during the run, is kept and the result is
+    /// `FinishOutcome::Requeued`. With `None` the entry is always deleted.
+    ///
     /// Returns `FinishOutcome::AlreadyStored` if the run row already
     /// exists, also when an overlapping call stores it between the
     /// check and the `INSERT INTO run`. The web handler turns that into
@@ -756,6 +771,7 @@ INSERT INTO run (
         command: &str,
         instigated_context: Option<&serde_json::Value>,
         queue_id: i64,
+        queue_version: Option<i64>,
     ) -> Result<FinishOutcome, sqlx::Error> {
         // Idempotency guard. Cheap (PK lookup); we surface
         // AlreadyStored to the caller rather than silently no-op'ing
@@ -770,8 +786,9 @@ INSERT INTO run (
             // around when the worker re-finishes after a transient
             // network hiccup. Harmless if the previous attempt already
             // deleted it.
-            let _ = sqlx::query("DELETE FROM queue WHERE id = $1")
+            let _ = sqlx::query(DELETE_FINISHED_QUEUE_ITEM)
                 .bind(queue_id)
+                .bind(queue_version)
                 .execute(self.pool())
                 .await;
             log::info!(
@@ -819,10 +836,17 @@ INSERT INTO run (
                 .await?;
         }
 
-        sqlx::query("DELETE FROM queue WHERE id = $1")
+        let deleted = sqlx::query(DELETE_FINISHED_QUEUE_ITEM)
             .bind(queue_id)
+            .bind(queue_version)
             .execute(&mut *tx)
-            .await?;
+            .await?
+            .rows_affected();
+        let kept = deleted == 0
+            && sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM queue WHERE id = $1)")
+                .bind(queue_id)
+                .fetch_one(&mut *tx)
+                .await?;
 
         tx.commit().await?;
         crate::metrics::MetricsCollector::record_run_completion(
@@ -830,7 +854,11 @@ INSERT INTO run (
             &result.code,
             (result.finish_time - result.start_time).num_milliseconds() as f64 / 1000.0,
         );
-        Ok(FinishOutcome::Stored)
+        Ok(if kept {
+            FinishOutcome::Requeued
+        } else {
+            FinishOutcome::Stored
+        })
     }
 
     /// Transaction-aware counterpart of [`store_builder_result`], so
@@ -1147,6 +1175,7 @@ INSERT INTO run (
                 candidate.success_chance,
                 queue.priority,
                 queue.bucket::text AS bucket,
+                queue.xmin::text::bigint AS queue_version,
                 CASE
                     WHEN candidate.success_chance IS NOT NULL THEN
                         (candidate.success_chance * 100) + (100 - queue.priority)
@@ -2291,6 +2320,7 @@ mod tests {
             codebase: janitor_types::CodebaseName::new("foo").unwrap(),
             instigated_context: None,
             resume_from: None,
+            queue_version: None,
         }
     }
 
@@ -2316,7 +2346,7 @@ mod tests {
             let mut result = run.create_result("not-in-vcs".to_string(), None);
             assert_eq!(
                 runner_db
-                    .finish_run(&mut result, &run.command, None, queue_id)
+                    .finish_run(&mut result, &run.command, None, queue_id, None)
                     .await
                     .unwrap(),
                 FinishOutcome::Stored

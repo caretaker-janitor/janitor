@@ -239,6 +239,7 @@ mod tests {
             codebase: janitor_types::CodebaseName::new("test-codebase").unwrap(),
             instigated_context: None,
             resume_from: None,
+            queue_version: None,
         }
     }
 

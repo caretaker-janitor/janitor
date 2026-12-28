@@ -1802,6 +1802,7 @@ async fn post_kill_jenkins_run_returns_501() {
         vcs_info: VcsInfo::default(),
         instigated_context: None,
         resume_from: None,
+        queue_version: None,
     };
     state.active_runs.store(active_run).await;
 
@@ -2419,6 +2420,7 @@ async fn public_finish_returns_403_when_worker_does_not_own_run() {
         vcs_info: VcsInfo::default(),
         instigated_context: None,
         resume_from: None,
+        queue_version: None,
     };
     state.active_runs.store(active_run).await;
 
@@ -2591,6 +2593,143 @@ async fn end_to_end_assignment_lifecycle() {
             .is_none(),
         "active run should be dropped from Redis after finish"
     );
+}
+
+/// A schedule request made while its run is in progress is queued
+/// again when the run finishes, with the settings of that request.
+#[tokio::test]
+async fn schedule_during_run_is_queued_after_finish() {
+    let config = test_utils::TestConfigBuilder::new()
+        .with_campaign("test-campaign", "true")
+        .with_campaign("control", "true");
+    let Some((app, state)) =
+        test_utils::create_test_app_with_state_with_config_if_available(config)
+            .await
+            .expect("test app setup should either succeed or return None cleanly")
+    else {
+        eprintln!("skipping: no test resources");
+        return;
+    };
+    let pool = state.database.pool().clone();
+    insert_codebase(&pool, "requeue-cb").await;
+    state
+        .auth_service
+        .create_worker("envelope-worker", "envelope-pw", None)
+        .await
+        .expect("create worker");
+    sqlx::query("INSERT INTO change_set (id, campaign) VALUES ('requeue-cs', 'test-campaign')")
+        .execute(&pool)
+        .await
+        .expect("insert change_set");
+    sqlx::query(
+        "INSERT INTO candidate (codebase, campaign, command, change_set)
+         VALUES ('requeue-cb', 'test-campaign', 'true', 'requeue-cs')",
+    )
+    .execute(&pool)
+    .await
+    .expect("insert candidate");
+
+    let schedule = |body: Value| {
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/schedule")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        app.clone().oneshot(req)
+    };
+    let mut request = json!({
+        "codebase": "requeue-cb",
+        "campaign": "test-campaign",
+        "change_set": "requeue-cs",
+    });
+    let response = schedule(request.clone()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let assignment = request_assignment(app.clone()).await;
+    let run_id = assignment["id"].as_str().unwrap();
+    request["refresh"] = json!(true);
+    request["requester"] = json!("second");
+    let response = schedule(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let boundary = "requeue-boundary";
+    let body = format!(
+        "--{boundary}\r\n\
+         Content-Disposition: form-data; name=\"metadata\"; filename=\"result.json\"\r\n\
+         Content-Type: application/json\r\n\r\n\
+         {{\"code\":\"success\",\"main_branch_revision\":\"base-rev\"}}\r\n\
+         --{boundary}--\r\n"
+    );
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("/active-runs/{run_id}/finish"))
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(Body::from(body))
+        .unwrap();
+    let response = app.oneshot(req).await.unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+
+    // The runner queues the control run after its own follow-up schedule.
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM queue WHERE campaign = 'control')",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("queue query")
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("finishing the run should queue a control run");
+
+    let queued: Vec<(bool, Option<String>)> =
+        sqlx::query_as("SELECT refresh, requester FROM queue WHERE campaign = 'test-campaign'")
+            .fetch_all(&pool)
+            .await
+            .expect("queue query");
+    assert_eq!(queued, vec![(true, Some("second".to_string()))]);
+}
+
+/// Killing a run releases its claim on the queue entry.
+#[tokio::test]
+async fn kill_run_releases_queue_claim() {
+    let Some((_app, state)) = setup().await else {
+        eprintln!("skipping: no test resources");
+        return;
+    };
+    let Ok(redis_url) = std::env::var("TEST_REDIS_URL") else {
+        eprintln!("skipping: TEST_REDIS_URL unset and no container");
+        return;
+    };
+    let database = Arc::new(janitor_runner::database::RunnerDatabase::new_with_redis(
+        state.database.pool().clone(),
+        redis::Client::open(redis_url.as_str()).unwrap(),
+    ));
+    seed_active_run_for_finish(&state, "kill-claim-run").await;
+    let run_id = janitor_types::RunId::new("kill-claim-run").unwrap();
+    // The claim hash is shared, so drop a claim on 1 left by an earlier run.
+    database.unassign_queue_item(1).await.unwrap();
+    database
+        .assign_queue_item(1, "finish-worker", &run_id)
+        .await
+        .expect("claim queue item");
+
+    let mut watchdog = janitor_runner::Watchdog::new(
+        database.clone(),
+        state.active_runs.clone(),
+        janitor_runner::WatchdogConfig::default(),
+    );
+    assert!(watchdog.kill_run(&run_id).await.expect("kill run"));
+    assert!(!database
+        .get_assigned_queue_items()
+        .await
+        .unwrap()
+        .contains(&1));
 }
 
 /// Seed a candidate ready to be assigned, then walk the setup that
@@ -3294,6 +3433,7 @@ async fn seed_active_run_on_branch(state: &Arc<AppState>, log_id: &str, branch_u
         },
         instigated_context: None,
         resume_from: None,
+        queue_version: None,
     };
     state.active_runs.store(run).await;
 }
@@ -4235,6 +4375,7 @@ async fn finish_with_artifact(
             vcs_info: VcsInfo::default(),
             instigated_context: None,
             resume_from: None,
+            queue_version: None,
         })
         .await;
 

@@ -3405,7 +3405,9 @@ fn wants_control_run(
 /// queue-item assignment, pub/sub `queue`, bump the last-success
 /// Prometheus gauge, and spawn a follow-up
 /// [`janitor::schedule::do_schedule_regular`] for the same
-/// `(codebase, campaign)`. Errors are logged but not propagated: the
+/// `(codebase, campaign)`, unless `requeued` says its queue entry was
+/// kept for a run scheduled during this one, which the follow-up would
+/// overwrite. Errors are logged but not propagated: the
 /// run has already been persisted and the caller's HTTP response
 /// should reflect that, not a transient pub/sub or follow-up
 /// scheduling failure.
@@ -3414,6 +3416,7 @@ async fn publish_finish_events(
     run_id: &RunId,
     janitor_result: &crate::JanitorResult,
     queue_id: i64,
+    requeued: bool,
 ) {
     // The DB writes already committed. If any of these Redis side
     // effects fails we can't roll back, so we log at error, bump the
@@ -3468,41 +3471,43 @@ async fn publish_finish_events(
     let main_branch_revision = janitor_result.main_branch_revision.clone();
     let config = state.config.clone();
     tokio::spawn(async move {
-        match janitor::schedule::do_schedule_regular(
-            &pool,
-            &codebase,
-            &campaign,
-            None,
-            None,
-            None,
-            None,
-            Some("after run schedule"),
-            0.0,
-            context_str.as_deref(),
-            change_set.as_ref(),
-            false,
-            false,
-            None,
-        )
-        .await
-        {
-            Ok(_) => {}
-            Err(janitor::schedule::Error::CandidateUnavailable { .. }) => {
-                log::debug!(
-                    "not rescheduling {}/{} after {}: no candidate available",
-                    codebase,
-                    campaign,
-                    log_id_owned
-                );
-            }
-            Err(e) => {
-                log::warn!(
-                    "Failed to schedule follow-up for {}/{} after {}: {}",
-                    codebase,
-                    campaign,
-                    log_id_owned,
-                    e
-                );
+        if !requeued {
+            match janitor::schedule::do_schedule_regular(
+                &pool,
+                &codebase,
+                &campaign,
+                None,
+                None,
+                None,
+                None,
+                Some("after run schedule"),
+                0.0,
+                context_str.as_deref(),
+                change_set.as_ref(),
+                false,
+                false,
+                None,
+            )
+            .await
+            {
+                Ok(_) => {}
+                Err(janitor::schedule::Error::CandidateUnavailable { .. }) => {
+                    log::debug!(
+                        "not rescheduling {}/{} after {}: no candidate available",
+                        codebase,
+                        campaign,
+                        log_id_owned
+                    );
+                }
+                Err(e) => {
+                    log::warn!(
+                        "Failed to schedule follow-up for {}/{} after {}: {}",
+                        codebase,
+                        campaign,
+                        log_id_owned,
+                        e
+                    );
+                }
             }
         }
 
@@ -3735,17 +3740,19 @@ async fn finish_run_multipart_internal(
     // Atomically insert the `run` row and related result state. See
     // the multipart-finish branch above for why AlreadyStored surfaces
     // as 409 Conflict.
-    match state
+    let requeued = match state
         .database
         .finish_run(
             &mut janitor_result,
             &active_run.command,
             active_run.instigated_context.as_ref(),
             active_run.queue_id,
+            active_run.queue_version,
         )
         .await
     {
-        Ok(crate::database::FinishOutcome::Stored) => {}
+        Ok(crate::database::FinishOutcome::Stored) => false,
+        Ok(crate::database::FinishOutcome::Requeued) => true,
         Ok(crate::database::FinishOutcome::AlreadyStored) => {
             log::info!(
                 "Run {} already stored; replying 409 so the worker stops retrying",
@@ -3764,7 +3771,7 @@ async fn finish_run_multipart_internal(
                 format!("Failed to store result: {}", e),
             );
         }
-    }
+    };
 
     // Set resume information if this run resumed from another
     if let Some(ref resume_from_id) = active_run.resume_from {
@@ -3780,7 +3787,14 @@ async fn finish_run_multipart_internal(
 
     // Publish the completed result to subscribers and tear down the
     // active-run state.
-    publish_finish_events(&state, &run_id, &janitor_result, active_run.queue_id).await;
+    publish_finish_events(
+        &state,
+        &run_id,
+        &janitor_result,
+        active_run.queue_id,
+        requeued,
+    )
+    .await;
     crate::metrics::MetricsCollector::set_active_runs(
         &active_run.worker_name,
         state
@@ -4029,6 +4043,7 @@ async fn abort_assignment(
             &assignment.queue_item.command,
             assignment.queue_item.context.as_ref(),
             assignment.queue_item.id,
+            Some(assignment.queue_version),
         )
         .await
     {
@@ -4582,6 +4597,14 @@ async fn assign_work_internal(
             &format!("Forge {} rate-limited us; retry after {}s", host, wait_secs),
         )
         .await;
+        if let Err(e) = state
+            .database
+            .unassign_queue_item(assignment.queue_item.id)
+            .await
+        {
+            log::error!("Failed to unassign queue item from Redis: {}", e);
+            MetricsCollector::record_redis_error("unassign_queue_item");
+        }
 
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -4618,6 +4641,7 @@ async fn assign_work_internal(
         codebase: assignment.queue_item.codebase.clone(),
         instigated_context: assignment.queue_item.context.clone(),
         resume_from,
+        queue_version: Some(assignment.queue_version),
     };
 
     // Store active run in the in-memory store

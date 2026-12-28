@@ -717,6 +717,10 @@ pub struct ActiveRun {
     pub instigated_context: Option<serde_json::Value>,
     /// Optional resume from run ID.
     pub resume_from: Option<RunId>,
+    /// Version of the queue entry when the run was assigned, see
+    /// [`QueueAssignment::queue_version`].
+    #[serde(default)]
+    pub queue_version: Option<i64>,
 }
 
 impl ActiveRun {
@@ -1589,6 +1593,10 @@ pub struct QueueAssignment {
     pub queue_item: QueueItem,
     /// VCS information for the codebase.
     pub vcs_info: VcsInfo,
+    /// Version (`xmin`) of the queue entry when it was picked, so that
+    /// finishing the run keeps an entry that was scheduled again while
+    /// the run was in progress.
+    pub queue_version: i64,
 }
 
 /// Application state for the runner.
@@ -1902,6 +1910,7 @@ mod tests {
             codebase: CodebaseName::new("test-codebase").unwrap(),
             instigated_context: None,
             resume_from: None,
+            queue_version: None,
         };
 
         assert_eq!(active_run.vcs_type(), Some("git"));

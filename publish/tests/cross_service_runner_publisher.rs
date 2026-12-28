@@ -155,7 +155,7 @@ test_with_database! {
         // Runner side: persist the completed run.
         let db = RunnerDatabase::new(pool.clone());
         let mut result = make_result(run_id, codebase, suite, change_set);
-        db.finish_run(&mut result, "echo hi", None, qid)
+        db.finish_run(&mut result, "echo hi", None, qid, None)
             .await
             .expect("finish_run");
 

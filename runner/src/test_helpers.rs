@@ -281,6 +281,7 @@ mod tests {
                 "lintian-brush",
                 Some(&serde_json::json!({"from": "test"})),
                 queue_id,
+                None,
             ))
             .await;
             assert_eq!(outcome.unwrap(), FinishOutcome::Stored);
@@ -379,7 +380,7 @@ mod tests {
 
             // A retried /finish is not counted again.
             let (outcome, recorded) =
-                capture_local(runner_db.finish_run(&mut result, "lintian-brush", None, queue_id))
+                capture_local(runner_db.finish_run(&mut result, "lintian-brush", None, queue_id, None))
                     .await;
             assert_eq!(outcome.unwrap(), FinishOutcome::AlreadyStored);
             assert_eq!(recorded, Snapshot::new());
@@ -390,7 +391,7 @@ mod tests {
             older_result.finish_time = older_result.start_time + ChronoDuration::minutes(2);
             older_result.main_branch_revision = Some(RevisionId::from(b"stale".to_vec()));
             runner_db
-                .finish_run(&mut older_result, "lintian-brush", None, queue_id)
+                .finish_run(&mut older_result, "lintian-brush", None, queue_id, None)
                 .await
                 .unwrap();
             let scan_after_older_run: (String, NaiveDateTime) = sqlx::query_as(

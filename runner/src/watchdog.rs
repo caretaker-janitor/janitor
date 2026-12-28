@@ -568,6 +568,7 @@ impl Watchdog {
                 &run.command,
                 run.instigated_context.as_ref(),
                 run.queue_id,
+                run.queue_version,
             )
             .await
         {
@@ -587,6 +588,10 @@ impl Watchdog {
         }
 
         self.active_runs.remove(&run.log_id).await;
+        if let Err(e) = self.database.unassign_queue_item(run.queue_id).await {
+            log::error!("Failed to unassign queue item from Redis: {}", e);
+            crate::metrics::MetricsCollector::record_redis_error("unassign_queue_item");
+        }
         crate::metrics::MetricsCollector::set_active_runs(
             &run.worker_name,
             self.active_runs.count_for_worker(&run.worker_name).await as i64,
@@ -964,6 +969,7 @@ mod tests {
             codebase: janitor_types::CodebaseName::new("test-codebase").unwrap(),
             instigated_context: None,
             resume_from: None,
+            queue_version: None,
         };
 
         let result = watchdog
