@@ -2423,6 +2423,38 @@ mod tests {
             assert_eq!(error.code(), "invalid-command-syntax");
         }
 
+        #[tokio::test]
+        #[serial_test::serial]
+        async fn publish_task_bts_mode_needs_allow_create_proposal() {
+            use breezyshim::workingtree::WorkingTree;
+
+            let env = breezyshim::testing::TestEnv::new();
+            let target_dir = env.working_dir.join("target");
+            let source_url = url::Url::from_directory_path(env.working_dir.join("source")).unwrap();
+            let source = breezyshim::controldir::create_standalone_workingtree(&target_dir, "git")
+                .unwrap()
+                .controldir()
+                .sprout(source_url.clone(), None, Some(true), None, None)
+                .unwrap()
+                .open_workingtree()
+                .unwrap();
+
+            let mut request = worker_request();
+            request.mode = Mode::Bts;
+            request.target_branch_url = url::Url::from_directory_path(&target_dir).unwrap();
+            request.source_branch_url = source_url;
+            request.revision_id = source
+                .build_commit()
+                .message("Change")
+                .allow_pointless(true)
+                .commit()
+                .unwrap();
+            let error = publish_one::run_publish_task(Some(PathBuf::from(".")), request)
+                .await
+                .unwrap_err();
+            assert_eq!(error.code(), "nothing-to-do");
+        }
+
         const FAKE_FORGES_PY: &std::ffi::CStr = cr#"
 from breezy.errors import BzrError, UnexpectedHttpStatus
 from breezy.forge import ForgeLoginRequired, UnsupportedForge

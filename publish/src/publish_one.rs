@@ -230,9 +230,12 @@ pub fn publish_one(
         }
     };
 
-    assert_ne!(request.mode, Mode::Bts);
-
-    let forge: Option<Forge> = match breezyshim::forge::get_forge(&target_branch) {
+    let forge_lookup = if request.mode == Mode::Bts {
+        breezyshim::debian::bts::get_forge()
+    } else {
+        breezyshim::forge::get_forge(&target_branch)
+    };
+    let forge: Option<Forge> = match forge_lookup {
         Err(e @ BrzError::UnsupportedForge(..)) => {
             if ![Mode::Push, Mode::BuildOnly].contains(&request.mode) {
                 let url = target_branch.get_user_url();
@@ -746,10 +749,14 @@ pub fn publish(
         &source_branch,
         &target_branch,
         resume_branch.as_ref(),
-        mode.try_into().map_err(|_| PublishError::Failure {
-            description: "Invalid publish mode".to_string(),
-            code: "invalid-mode".to_string(),
-        })?,
+        match mode {
+            // The BTS forge files the proposal as a bug.
+            Mode::Bts => silver_platter::Mode::Propose,
+            mode => mode.try_into().map_err(|_| PublishError::Failure {
+                description: "Invalid publish mode".to_string(),
+                code: "invalid-mode".to_string(),
+            })?,
+        },
         derived_branch_name,
         |description_format, _: Option<&MergeProposal>| renderer.description(description_format),
         Some(|_: Option<&MergeProposal>| renderer.commit_message()),

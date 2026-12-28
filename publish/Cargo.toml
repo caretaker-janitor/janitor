@@ -11,7 +11,7 @@ homepage = "https://github.com/jelmer/janitor"
 [dependencies]
 async-trait = "0.1"
 axum = { workspace = true }
-breezyshim = { workspace = true, features = ["sqlx"] }
+breezyshim = { workspace = true, features = ["debian", "sqlx"] }
 chrono.workspace = true
 clap = { workspace = true, features = ["derive"] }
 debian-changelog = { workspace = true }
