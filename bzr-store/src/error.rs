@@ -1,6 +1,6 @@
 //! Error handling for the BZR Store service
 
-use axum::http::StatusCode;
+use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use thiserror::Error;
@@ -117,7 +117,15 @@ impl IntoResponse for BzrError {
             details: self.to_string(),
         });
 
-        (status, body).into_response()
+        let mut response = (status, body).into_response();
+        // Clients only send credentials when a 401 carries a challenge.
+        if status == StatusCode::UNAUTHORIZED {
+            response.headers_mut().insert(
+                header::WWW_AUTHENTICATE,
+                HeaderValue::from_static("Basic realm=\"Janitor\""),
+            );
+        }
+        response
     }
 }
 

@@ -225,3 +225,37 @@ test_with_database! {
         handle.abort();
     }
 }
+
+test_with_database! {
+    schema = Core;
+    async fn test_public_push_with_worker_credentials(test_db: TestDatabase) {
+        seed_codebase(test_db.pool(), "foo").await;
+        seed_worker(test_db.pool(), "alice", "s3cret").await;
+        let tmp = TempDir::new().unwrap();
+        build_two_commit_branch(&tmp.path().join("foo"));
+        let local = TempDir::new().unwrap();
+        let (_, rev2) = build_two_commit_branch(local.path());
+        let cfg = build_config(tmp.path(), test_db_url(&test_db));
+        let (_admin, public) = create_applications(cfg, janitor_config_with_campaign())
+            .await
+            .unwrap();
+        let (addr, handle) = spawn(public).await;
+        let url: url::Url = format!("bzr+http://alice:s3cret@{}/bzr/foo", addr).parse().unwrap();
+        // The client blocks, so run it off the runtime that serves its requests.
+        tokio::task::spawn_blocking(move || {
+            let _env = breezyshim::testing::TestEnv::new();
+            let branch = breezyshim::branch::open_as_generic(local.path()).unwrap();
+            // Breezy sends the credentials only once the write is challenged.
+            breezyshim::controldir::open(&url, None)
+                .unwrap()
+                .push_branch(&branch, None, None, Some(true), None)
+                .unwrap();
+        })
+        .await
+        .unwrap();
+
+        let branch = breezyshim::branch::open_as_generic(tmp.path().join("foo").as_path()).unwrap();
+        assert_eq!(branch.last_revision().as_str(), rev2);
+        handle.abort();
+    }
+}

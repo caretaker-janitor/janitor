@@ -13,8 +13,9 @@
 //!    transport is cloned into the campaign/role sub-paths; the
 //!    directories are created with `ensure_base()` only on a
 //!    write-enabled request.
-//! 4. When `allow_writes` is false, wraps the backing and jail
-//!    transports in `readonly+<url>` so writes are rejected at the
+//! 4. When `allow_writes` is false, answers a request whose verb may
+//!    write with 401 and a Basic challenge, and wraps the backing and
+//!    jail transports in `readonly+<url>` so writes are rejected at the
 //!    transport layer.
 //! 5. Feeds the HTTP request body through
 //!    [`breezyshim::bazaar::smart::detect_protocol_factory`],
@@ -74,6 +75,11 @@ fn handle_exchange(
     allow_writes: bool,
     body: &[u8],
 ) -> Result<Vec<u8>> {
+    // Challenge for credentials, as Breezy only sends them after a 401.
+    if !allow_writes && smart::request_may_write(body)? {
+        return Err(BzrError::AuthenticationFailed);
+    }
+
     // Only a write-enabled request may create the shared repo.
     if allow_writes {
         open_or_create_shared_repo(repo_path)?;
