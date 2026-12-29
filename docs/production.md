@@ -146,6 +146,18 @@ pass its URL to both as `--git-url`. If the codebases use another URL for it,
 e.g. one on an internal network, pass that as `--internal-git-url` and the
 public one is shown instead.
 
+## Rate limiting
+
+The publisher limits the open merge proposals in each rate limit bucket.
+A candidate's bucket is the `rate_limit_bucket` of its publish policy, and
+candidates without one are not limited. While a bucket is full, its runs
+that would open a new merge proposal wait for a later publish cycle, unless
+someone presses "Publish now". `janitor-publish --rate-limiter` chooses
+the limit. With `slowstart`, a bucket may have one more open merge proposal
+than it has merged or applied ones, so a new bucket starts at one.
+`GET /rate-limits` on the publisher shows the open and maximum counts per
+bucket.
+
 ## Web UI login
 
 The web UI supports OAuth2 login, configured via `oauth2_provider` in
