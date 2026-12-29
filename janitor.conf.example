@@ -209,6 +209,10 @@ oauth2_provider {
   publisher_group: "janitor-team/publishers"
 }
 
+# Hide reviewer e-mail addresses from visitors who are not logged in. They
+# see a login link instead. Optional.
+# hide_reviewer_identities: true
+
 # Note that you'll need to run janitor-archive to publish apt archives
 apt_repository {
   name: "lintian-fixes"

@@ -136,7 +136,9 @@ pass its public URL to `janitor-site` and `janitor-cupboard` with `--git-url`.
 
 Pass the same `--external-url` to `janitor-site` and `janitor-cupboard`: the
 cupboard relies on the site for logging in, live updates, raw diffs and
-rescheduling runs.
+rescheduling runs. Pass the same `--site-title` to both as well: it is the
+name of the instance shown in their page titles and in the cupboard's
+navigation.
 
 If there is no publisher, pass an empty `--publisher-url` to `janitor-cupboard`
 to leave out the pages about publishing.
