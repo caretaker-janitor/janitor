@@ -19,15 +19,23 @@
 //! columns and types are exactly what `check_existing_mp` will see in
 //! production.
 
+use std::collections::HashMap;
+use std::sync::Mutex;
+
 use chrono::{Duration, Utc};
 use janitor::state::ResultTag;
 use janitor::test_with_database;
+use janitor::vcs::{LocalGitVcsManager, VcsManager};
+use janitor_publish::rate_limiter::{NonRateLimiter, RateLimiter};
 use janitor_publish::state::{
     get_last_effective_run, get_merge_proposal_run, get_run, guess_proposal_info_from_revision,
     iter_publish_ready,
 };
-use janitor_publish::{derived_branch_name, get_publish_policy};
-use janitor_types::{Campaign, CodebaseName, RunId};
+use janitor_publish::{
+    derived_branch_name, get_publish_policy, publish_from_policy, PublishWorker,
+};
+use janitor_types::publish::Mode;
+use janitor_types::{Campaign, CodebaseName, RunId, VcsType};
 use sqlx::PgPool;
 
 /// Insert the upstream FK rows (`codebase` + `change_set`) needed by
@@ -548,6 +556,56 @@ test_with_database! {
         // Multi-result-branch runs append /<role> to disambiguate.
         assert_eq!(main_name, "fresh-releases/main");
         assert_eq!(ptar_name, "fresh-releases/pristine-tar");
+
+        // While main's proposal is open, max_frequency_days does not hold
+        // pristine-tar back. Its publish then fails, as no branch is stored.
+        for query in [
+            "INSERT INTO merge_proposal (url, status, revision, codebase)
+             VALUES ('https://example.invalid/cb-1/pulls/1', 'open', 'rev-tip', 'cb-1')",
+            "INSERT INTO publish (
+                id, change_set, codebase, branch_name, role, mode, result_code, revision,
+                merge_proposal_url
+             ) VALUES (
+                'publish-1', 'cs-1', 'cb-1', 'fresh-releases/main', 'main', 'propose', 'success',
+                'rev-tip', 'https://example.invalid/cb-1/pulls/1'
+             )",
+        ] {
+            sqlx::query(query).execute(test_db.pool()).await.unwrap();
+        }
+        let vcs_manager: Box<dyn VcsManager> =
+            Box::new(LocalGitVcsManager::new("/nonexistent".into()));
+        let rate_limiter: Box<dyn RateLimiter> = Box::new(NonRateLimiter);
+        publish_from_policy(
+            test_db.pool(),
+            None,
+            &campaign,
+            &PublishWorker::new(
+                None,
+                None,
+                "http://differ.invalid".parse().unwrap(),
+                None,
+                None,
+            ),
+            &Mutex::new(rate_limiter),
+            &HashMap::from([(VcsType::Git, vcs_manager)]),
+            &last,
+            "pristine-tar",
+            None,
+            &"https://example.invalid/cb-1".parse().unwrap(),
+            Mode::Propose,
+            Some(7),
+            "deb-new-upstream",
+            false,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+        let roles: Vec<String> = sqlx::query_scalar("SELECT role FROM publish ORDER BY role")
+            .fetch_all(test_db.pool())
+            .await
+            .unwrap();
+        assert_eq!(roles, ["main", "pristine-tar"]);
     }
 }
 
