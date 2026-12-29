@@ -693,7 +693,10 @@ async def test_api_tokens(aiohttp_client, aiohttp_server, database_location):
         soup = BeautifulSoup(await resp.text(), "html.parser")
         section = soup.find(id="api-tokens")
         assert section is not None
-        return [form["action"] for form in section.find_all("form")]
+        return {
+            row.form["action"]: "(expired)" in row.get_text()
+            for row in section.select("tbody tr")
+        }
 
     (status, token), (_, short_token) = await create(), await create(days="7")
     token_hash = hashlib.sha256(token.encode()).hexdigest()
@@ -706,11 +709,10 @@ async def test_api_tokens(aiohttp_client, aiohttp_server, database_location):
     assert status == 201
     assert [t["hash"] for t in tokens] == [token_hash, short_hash]
     assert [r[0] for r in lifetimes] == ["30 days", "7 days"]
-    assert await listed() == [
-        "/api-tokens",
-        f"/api-tokens/{token_hash}/delete",
-        f"/api-tokens/{short_hash}/delete",
-    ]
+    assert await listed() == {
+        f"/api-tokens/{token_hash}/delete": False,
+        f"/api-tokens/{short_hash}/delete": False,
+    }
     async with client.app.database.acquire() as conn:
         await conn.execute(
             "UPDATE site_api_token SET expires_at = NOW() - INTERVAL '1 second' "
@@ -719,7 +721,12 @@ async def test_api_tokens(aiohttp_client, aiohttp_server, database_location):
         )
     schedule = "/api/lintian-fixes/c/foo/schedule"
     bad = {"offset": "x"}
-    assert await listed() == ["/api-tokens", f"/api-tokens/{token_hash}/delete"]
+    tokens = await (await client.get("/api-tokens", cookies=alice_session)).json()
+    assert [t["hash"] for t in tokens] == [token_hash]
+    assert await listed() == {
+        f"/api-tokens/{token_hash}/delete": False,
+        f"/api-tokens/{short_hash}/delete": True,
+    }
     assert [
         await call("POST", schedule, token=token, data=bad),
         await call("POST", schedule, token=short_token, data=bad),
@@ -743,9 +750,15 @@ async def test_api_tokens(aiohttp_client, aiohttp_server, database_location):
         (303, "303: See Other"),
         (401, "invalid token"),
     ]
-    # Deleting a token also deletes the expired ones.
+    # The short token outlived the delete. A week after expiry, a new token removes it.
+    assert await listed() == {f"/api-tokens/{short_hash}/delete": True}
     async with client.app.database.acquire() as conn:
-        assert await conn.fetchval("SELECT COUNT(*) FROM site_api_token") == 0
+        await conn.execute(
+            "UPDATE site_api_token SET expires_at = NOW() - INTERVAL '8 days'"
+        )
+    await create()
+    async with client.app.database.acquire() as conn:
+        assert await conn.fetchval("SELECT COUNT(*) FROM site_api_token") == 1
 
 
 async def test_result_file_log_from_runner(aiohttp_client, database_location):

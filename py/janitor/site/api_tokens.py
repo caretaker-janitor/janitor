@@ -71,8 +71,8 @@ async def handle_token_list(request):
     check_logged_in(request)
     async with request.app["pool"].acquire() as conn:
         rows = await conn.fetch(
-            "SELECT hash, created, expires_at FROM site_api_token "
-            "WHERE owner = $1 AND expires_at > NOW() ORDER BY created",
+            "SELECT hash, created, expires_at, expires_at < NOW() AS expired "
+            "FROM site_api_token WHERE owner = $1 ORDER BY created",
             request["user"]["sub"],
         )
     accept = request.headers.get("Accept", "*/*")
@@ -89,6 +89,7 @@ async def handle_token_list(request):
                 "expires_at": row["expires_at"].isoformat(),
             }
             for row in rows
+            if not row["expired"]
         ]
     )
 

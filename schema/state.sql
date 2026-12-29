@@ -554,7 +554,7 @@ CREATE FUNCTION expire_site_api_token_delete_old_rows() RETURNS trigger
   AS
 $$
 BEGIN
-  DELETE FROM site_api_token WHERE expires_at < NOW();
+  DELETE FROM site_api_token WHERE expires_at < NOW() - INTERVAL '1 week';
   RETURN NEW;
 END;
 $$;

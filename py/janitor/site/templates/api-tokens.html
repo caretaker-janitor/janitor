@@ -30,12 +30,12 @@
                     {% for token in tokens %}
                         <tr>
                             <td>{{ format_timestamp(token.created) }}</td>
-                            <td>{{ format_timestamp(token.expires_at) }}</td>
+                            <td>{{ format_timestamp(token.expires_at) }}{% if token.expired %} (expired){% endif %}</td>
                             <td>
                                 <form method="post" action="/api-tokens/{{ token.hash }}/delete">
                                     <input type="submit"
                                            value="Delete"
-                                           aria-label="Delete the token that expires {{ format_timestamp(token.expires_at) }}" />
+                                           aria-label="Delete the token that {{ 'expired' if token.expired else 'expires' }} {{ format_timestamp(token.expires_at) }}" />
                                 </form>
                             </td>
                         </tr>

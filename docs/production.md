@@ -177,7 +177,8 @@ Scripts use an API token instead. Once logged in, open "API tokens" on
 the cupboard page and create one there, then send it as an
 `Authorization: Bearer <token>` header to the API. `janitor-admin`
 sends the token set in `JANITOR_TOKEN`. Tokens have a limited lifetime.
-The same page lists and deletes them.
+The same page lists and deletes them, and keeps an expired token listed
+for at least a week.
 
 The API is documented at `<external_url>/api/docs`, and the cupboard API
 at `<external_url>/cupboard/api/docs`.
