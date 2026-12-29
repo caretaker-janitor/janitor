@@ -16,6 +16,7 @@
 
 from datetime import timedelta
 
+import pytest
 from aiohttp import web
 
 from janitor import tracing, utcnow
@@ -222,18 +223,35 @@ async def test_generate_codebase_context(aiohttp_client, db, con):
     runner_app.router.add_get("/runs", handle_runs)
     runner_client = await aiohttp_client(runner_app)
 
-    context = await generate_codebase_context(
-        db,
-        config,
-        "mycampaign",
-        runner_client.session,
-        None,
-        {},
-        "foo",
-        tracing.request_span(None),
-        "run-1",
-        runner_url=str(runner_client.make_url("/")),
-    )
+    async def run_page_context(run_id, codebase="foo", campaign="mycampaign"):
+        return await generate_codebase_context(
+            db,
+            config,
+            campaign,
+            runner_client.session,
+            None,
+            {},
+            codebase,
+            tracing.request_span(None),
+            run_id,
+            runner_url=str(runner_client.make_url("/")),
+        )
+
+    # Under another codebase's or campaign's name, or a codebase name that
+    # does not exist, the run is sent to its own address.
+    for codebase, campaign in [
+        ("bar", "mycampaign"),
+        ("foo", "othercampaign"),
+        ("no-such-codebase", "mycampaign"),
+    ]:
+        with pytest.raises(web.HTTPPermanentRedirect) as redirect:
+            await run_page_context("run-1", codebase, campaign)
+        assert str(redirect.value.location) == "/mycampaign/c/foo/run-1"
+    with pytest.raises(web.HTTPNotFound) as not_found:
+        await run_page_context("no-such-run")
+    assert not_found.value.text == "no such run: no-such-run"
+
+    context = await run_page_context("run-1")
 
     assert context["candidate_context"] == "ctx"
     assert context["candidate_value"] == 10

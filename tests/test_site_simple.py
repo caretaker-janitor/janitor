@@ -748,6 +748,55 @@ async def test_api_tokens(aiohttp_client, aiohttp_server, database_location):
         assert await conn.fetchval("SELECT COUNT(*) FROM site_api_token") == 0
 
 
+async def test_generic_run_diff(aiohttp_client, database_location):
+    runs = {"r1": "lintian-fixes", "r2": "other-campaign"}
+
+    async def handle_run(request):
+        run_id = request.match_info["run_id"]
+        if run_id not in runs:
+            raise web.HTTPNotFound()
+        return web.json_response(
+            {
+                "codebase": "foo",
+                "campaign": runs[run_id],
+                "result_branches": [{"role": "main", "revision": None}],
+                "vcs_type": "git",
+            }
+        )
+
+    runner_app = web.Application()
+    runner_app.router.add_get("/runs/{run_id}", handle_run)
+    runner_client = await aiohttp_client(runner_app)
+    _private_app, app = await create_app(
+        config=create_config(database_location),
+        redis=FakeRedis(),
+        runner_url=str(runner_client.make_url("/")),
+    )
+    client = await aiohttp_client(app)
+
+    diff = {"Accept": "text/x-diff"}
+    resp = await client.get("/lintian-fixes/c/foo/r1", headers=diff)
+    assert resp.status == 200
+    assert await resp.text() == "Branch deleted"
+
+    # Under another codebase's or campaign's name, or a codebase name that
+    # does not exist, the run is sent to its own address.
+    for path in ["/lintian-fixes/c/bar/r1", "/lintian-fixes/c/no-such-codebase/r1"]:
+        resp = await client.get(path, headers=diff, allow_redirects=False)
+        assert resp.status == 308
+        assert resp.headers["Location"] == "/lintian-fixes/c/foo/r1"
+    for path in ["/lintian-fixes/c/foo/r2", "/lintian-fixes/c/bar/r2"]:
+        resp = await client.get(
+            path, params={"role": "main"}, headers=diff, allow_redirects=False
+        )
+        assert resp.status == 308
+        assert resp.headers["Location"] == "/other-campaign/c/foo/r2?role=main"
+
+    resp = await client.get("/lintian-fixes/c/foo/r0", headers=diff)
+    assert resp.status == 404
+    assert await resp.text() == "no run r0"
+
+
 async def test_result_file_log_from_runner(aiohttp_client, database_location):
     async def handle_log(request):
         key = (request.match_info["run_id"], request.match_info["filename"])

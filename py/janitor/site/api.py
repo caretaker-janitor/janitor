@@ -318,7 +318,7 @@ async def handle_diff(request):
     return await serve_run_diff(request, request.match_info["run_id"])
 
 
-async def serve_run_diff(request, run_id):
+async def serve_run_diff(request, run_id, codebase=None, campaign=None):
     role = request.query.get("role", "main")
     span = tracing.request_span(request)
     url = URL(request.app["runner_url"]) / "runs" / run_id
@@ -328,6 +328,16 @@ async def serve_run_diff(request, run_id):
                 raise web.HTTPNotFound(text=f"no run {run_id}")
             resp.raise_for_status()
             run = await resp.json()
+
+    # Under another codebase's or campaign's address, a run is sent to its own.
+    if codebase is not None and (
+        run["codebase"] != codebase or run["campaign"] != campaign
+    ):
+        raise web.HTTPPermanentRedirect(
+            location=URL(f"/{run['campaign']}/c/{run['codebase']}/{run_id}").with_query(
+                request.query
+            )
+        )
 
     branch = next(
         (b for b in run["result_branches"] if b["role"] == role),

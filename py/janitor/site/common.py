@@ -298,6 +298,19 @@ async def generate_codebase_context(
     runner_url: Optional[str] = None,
 ):
     async with db.acquire() as conn:
+        # The run first, so that under the name of another codebase or
+        # campaign, or of none, it is sent to its own address.
+        if run_id is not None:
+            if runner_url is None:
+                raise web.HTTPInternalServerError(text="runner_url not configured")
+            with span.new_child("runner:get-run"):
+                run = await fetch_run_detail(client, runner_url, run_id)
+            if run and (
+                run["codebase"] != codebase_name or run["campaign"] != campaign
+            ):
+                raise web.HTTPPermanentRedirect(
+                    location=URL(f"/{run['campaign']}/c/{run['codebase']}/{run_id}")
+                )
         with span.new_child("sql:codebase"):
             codebase = await conn.fetchrow(
                 """\
@@ -312,10 +325,6 @@ WHERE codebase.name = $1""",
         if codebase is None:
             raise web.HTTPNotFound(text=f"no such codebase: {codebase_name}")
         if run_id is not None:
-            if runner_url is None:
-                raise web.HTTPInternalServerError(text="runner_url not configured")
-            with span.new_child("runner:get-run"):
-                run = await fetch_run_detail(client, runner_url, run_id)
             if not run:
                 raise web.HTTPNotFound(text=f"no such run: {run_id}")
             merge_proposals = []

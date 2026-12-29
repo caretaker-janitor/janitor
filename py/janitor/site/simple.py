@@ -370,7 +370,9 @@ async def handle_generic_codebase(request):
             if run is None:
                 raise web.HTTPNotFound(text=f"no runs for {codebase}")
             run_id = run["id"]
-        return await serve_run_diff(request, run_id)
+        return await serve_run_diff(
+            request, run_id, codebase, request.match_info["campaign"]
+        )
     return await generate_codebase_context(
         request.app.database,
         request.app["config"],
