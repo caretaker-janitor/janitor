@@ -309,10 +309,20 @@ fn import_branches_git(
     let repo = vcs_result_controldir.open_repository().unwrap();
     let source_repo = local_branch.repository();
 
+    // Look up every revision before the push, as the callback below cannot
+    // return an error.
+    let mut git_shas = HashMap::new();
+    for r in branches
+        .iter()
+        .filter_map(|(_f, _n, _br, r)| r.as_ref())
+        .chain(tags.iter().filter_map(|(_n, r)| r.as_ref()))
+    {
+        git_shas.insert(r.clone(), source_repo.lookup_bzr_revision_id(r)?.0);
+    }
+
     // Clone for the sake of the closure
     let log_id_ = log_id.clone();
     let campaign_ = campaign.clone();
-    let source_repo_for_closure = source_repo.clone();
     let branches = branches.clone();
 
     let get_changed_refs = move |refs: &HashMap<Vec<u8>, (Vec<u8>, Option<RevisionId>)>| -> HashMap<Vec<u8>, (Vec<u8>, Option<RevisionId>)> {
@@ -322,7 +332,7 @@ fn import_branches_git(
             changed_refs.insert(
                 tagname.as_bytes().to_vec(),
                 if let Some(r) = r {
-                    (source_repo_for_closure.lookup_bzr_revision_id(r).unwrap().0, Some(r.clone()))
+                    (git_shas[r].clone(), Some(r.clone()))
                 } else {
                     (breezyshim::git::ZERO_SHA.to_vec(), r.clone())
                 },
@@ -341,7 +351,7 @@ fn import_branches_git(
                 }
                 continue;
             };
-            let target = (source_repo_for_closure.lookup_bzr_revision_id(r).unwrap().0, Some(r.clone()));
+            let target = (git_shas[r].clone(), Some(r.clone()));
             let tagname = format!("refs/tags/{}/{}", log_id_, n);
             changed_refs.insert(tagname.into_bytes(), target.clone());
             if update_current {
@@ -667,6 +677,47 @@ mod tests {
                 .unwrap()
                 .get_tag_dict()
                 .unwrap(),
+            &maplit::hashmap! {
+                "run/log_id/main".to_string() => revid1.clone(),
+                "log_id/tag".to_string() => revid1.clone(),
+                "run/other_id/main".to_string() => revid1.clone(),
+                "run/third_id/main".to_string() => revid1.clone(),
+            }
+        );
+
+        // A branch or tag at an invalid revision id fails the import, and
+        // nothing is pushed.
+        let invalid = RevisionId::from(b"not-a-revision-id".to_vec());
+        for (branch_revid, tag_revid) in [
+            (invalid.clone(), revid1.clone()),
+            (revid1.clone(), invalid.clone()),
+        ] {
+            let ret = import_branches(
+                janitor_types::VcsType::Git,
+                &target_url,
+                &source_tree.branch(),
+                &Campaign::new("campaign").unwrap(),
+                &RunId::new("fourth_id").unwrap(),
+                &vec![(
+                    "main".to_string(),
+                    "foo".to_string(),
+                    None,
+                    Some(branch_revid),
+                )],
+                vec![("other".to_string(), Some(tag_revid))],
+                true,
+                &mut None,
+            );
+            assert!(
+                matches!(ret, Err(BrzError::NoSuchRevision(ref r)) if r == &invalid),
+                "{:?}",
+                ret
+            );
+        }
+        let target_branch_foo = target.open_branch(Some("campaign/main")).unwrap();
+        assert_eq!(&target_branch_foo.last_revision(), &revid1);
+        assert_eq!(
+            &target_branch_foo.tags().unwrap().get_tag_dict().unwrap(),
             &maplit::hashmap! {
                 "run/log_id/main".to_string() => revid1.clone(),
                 "log_id/tag".to_string() => revid1.clone(),
