@@ -3,8 +3,11 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use janitor::vcs::{LocalGitVcsManager, VcsManager};
 use janitor::{test_utils::TestDatabase, test_with_database};
-use janitor_publish::rate_limiter::{FixedRateLimiter, RateLimiter};
+use janitor_publish::rate_limiter::{
+    FixedRateLimiter, RateLimitStats, RateLimitStatus, RateLimiter,
+};
 use janitor_publish::web::{
     Blocker, BlockerBackoffDetails, BlockerChangeSetDetails, BlockerCommandDetails,
     BlockerInactiveDetails, BlockerInfo, BlockerPreviousMpDetails, BlockerProposeRateLimitDetails,
@@ -16,7 +19,7 @@ use janitor_types::api::publish::{
     EmptyResponse, ErrorResponse, NotFoundResponse, SuccessWithUrlResponse,
 };
 use janitor_types::publish::MergeProposalStatus;
-use janitor_types::{Campaign, ChangeSetId, CodebaseName};
+use janitor_types::{Campaign, ChangeSetId, CodebaseName, VcsType};
 use serde::de::DeserializeOwned;
 use sqlx::PgPool;
 use tower::ServiceExt;
@@ -1594,6 +1597,79 @@ test_with_database! {
         assert_eq!(branches.len(), 1);
         assert_eq!(branches[0].role, "main");
         assert_eq!(branches[0].publish_mode.as_deref(), Some("propose"));
+    }
+}
+
+/// Allows every proposal, and notifies each time it is asked.
+struct NotifyingRateLimiter {
+    checked: Arc<tokio::sync::Notify>,
+    // Closes its channel when the state holding this limiter is dropped.
+    _dropped: tokio::sync::oneshot::Sender<()>,
+}
+
+impl RateLimiter for NotifyingRateLimiter {
+    fn set_mps_per_bucket(
+        &mut self,
+        _mps_per_bucket: &HashMap<MergeProposalStatus, HashMap<String, usize>>,
+    ) {
+    }
+
+    fn check_allowed(&self, _bucket: &str) -> RateLimitStatus {
+        self.checked.notify_one();
+        RateLimitStatus::Allowed
+    }
+
+    fn inc(&mut self, _bucket: &str) {}
+
+    fn get_stats(&self) -> Option<RateLimitStats> {
+        None
+    }
+}
+
+test_with_database! {
+    schema = Core;
+    async fn publish_pending_ready_records_attempts_it_stops_waiting_for(test_db: TestDatabase) {
+        let pool = test_db.pool();
+        seed_publish_ready_row(pool, "cb-1", "lintian-fixes", "run-1", "rev-tip").await;
+        sqlx::query("UPDATE run SET publish_status = 'approved'")
+            .execute(pool)
+            .await
+            .unwrap();
+        let checked = Arc::new(tokio::sync::Notify::new());
+        let (dropped_tx, dropped) = tokio::sync::oneshot::channel();
+        let state = build_state(
+            pool.clone(),
+            Box::new(NotifyingRateLimiter {
+                checked: checked.clone(),
+                _dropped: dropped_tx,
+            }),
+        )
+        .await;
+        let git: Box<dyn VcsManager> = Box::new(LocalGitVcsManager::new("/nonexistent".into()));
+        let state = Arc::new(AppState {
+            config: Box::leak(Box::new(
+                janitor::config::read_string(r#"campaign { name: "lintian-fixes" }"#).unwrap(),
+            )),
+            vcs_managers: Arc::new(HashMap::from([(VcsType::Git, git)])),
+            ..Arc::into_inner(state).unwrap()
+        });
+
+        // Stop waiting once the attempt has passed the rate limit check.
+        tokio::select! {
+            r = janitor_publish::publish_pending_ready(state, None, false) => {
+                panic!("publish_pending_ready returned first: {:?}", r)
+            }
+            () = checked.notified() => {}
+        }
+
+        // The state is dropped once the attempt no longer uses it.
+        dropped.await.unwrap_err();
+        let result_code: Option<String> =
+            sqlx::query_scalar("SELECT result_code FROM publish WHERE run_id = 'run-1'")
+                .fetch_optional(pool)
+                .await
+                .unwrap();
+        assert_eq!(result_code.as_deref(), Some("local-branch-missing"));
     }
 }
 

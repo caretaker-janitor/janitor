@@ -71,8 +71,8 @@ const MAX_FULL_SCAN_AGE_DAYS: i64 = 7;
 const GATE_WAIT_RELOG_SECS: u64 = 60;
 
 /// Upper bound on how long the queue waits for a single run's publish attempt.
-/// The in-process publish task can finish after the queue moves on. A timed-out
-/// run stays publish-ready and is retried next cycle.
+/// The attempt can finish after the queue moves on, and then records its
+/// outcome like any other attempt.
 const PER_RUN_PUBLISH_TIMEOUT_SECS: u64 = 300;
 
 /// Whether `last` (the completion time of the most recent full
@@ -335,21 +335,32 @@ pub async fn publish_pending_ready(
         // Consider publishing this run. Pass `policy_command` (the
         // candidate's canonical command) rather than `run.command`; the
         // two can drift when a campaign's command changes after a run.
+        // A task of its own, so that the outcome is still recorded when
+        // the queue stops waiting for it.
+        let attempt = tokio::spawn({
+            let state = state.clone();
+            let run = run.clone();
+            let push_limit = push_budget.remaining();
+            async move {
+                consider_publish_run(
+                    &state.conn,
+                    state.config,
+                    &state.publish_worker,
+                    &state.vcs_managers,
+                    &state.bucket_rate_limiter,
+                    &run,
+                    rate_limit_bucket.as_deref(),
+                    &unpublished_branches,
+                    &policy_command,
+                    push_limit,
+                    require_binary_diff,
+                )
+                .await
+            }
+        });
         let considered = tokio::time::timeout(
             std::time::Duration::from_secs(PER_RUN_PUBLISH_TIMEOUT_SECS),
-            consider_publish_run(
-                &state.conn,
-                state.config,
-                &state.publish_worker,
-                &state.vcs_managers,
-                &state.bucket_rate_limiter,
-                &run,
-                rate_limit_bucket.as_deref(),
-                &unpublished_branches,
-                &policy_command,
-                push_budget.remaining(),
-                require_binary_diff,
-            ),
+            attempt,
         )
         .await;
 
@@ -358,8 +369,8 @@ pub async fn publish_pending_ready(
                 error_count += 1;
                 log::error!(
                     "Timed out after {}s considering run {} (campaign: {}, codebase: {}) for \
-                     publishing; skipping so the queue can make progress. The run stays \
-                     publish-ready and will be retried next cycle.",
+                     publishing; skipping so the queue can make progress. The attempt \
+                     records its outcome when it finishes.",
                     PER_RUN_PUBLISH_TIMEOUT_SECS,
                     run.id,
                     run.campaign,
@@ -367,7 +378,8 @@ pub async fn publish_pending_ready(
                 );
                 *actions.entry(Some("timeout".to_string())).or_insert(0) += 1;
             }
-            Ok(Ok(outcome)) => {
+            Ok(Err(e)) => std::panic::resume_unwind(e.into_panic()),
+            Ok(Ok(Ok(outcome))) => {
                 match outcome {
                     PublishRunOutcome::Skipped(reason) => {
                         *actions.entry(Some(reason.to_string())).or_insert(0) += 1;
@@ -394,7 +406,7 @@ pub async fn publish_pending_ready(
 
                 log::debug!("Successfully considered run {} for publishing", run.id);
             }
-            Ok(Err(e)) => {
+            Ok(Ok(Err(e))) => {
                 error_count += 1;
                 log::error!("Error considering run {} for publishing: {}", run.id, e);
                 *actions.entry(Some("error".to_string())).or_insert(0) += 1;
