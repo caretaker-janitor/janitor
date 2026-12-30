@@ -180,6 +180,41 @@ campaign {
     )
 
 
+@pytest.mark.parametrize(
+    "result_code,result_branches,diff",
+    [
+        ("nothing-to-do", [], []),
+        ("nothing-new-to-do", [], []),
+        ("nothing-new-to-do", [("main", "main", "a", "b")], ["Diff: raw diff"]),
+    ],
+)
+def test_render_run_diff(result_code, result_branches, diff):
+    env = _cupboard_env()
+    env.globals.update(TEMPLATE_ENV)
+    config = read_config_string('campaign {\n  name: "some-fixes"\n}\n')
+    html = env.get_template("cupboard/run.html").render(
+        run={
+            "start_time": utcnow(),
+            "finish_time": utcnow(),
+            "change_set": "some-change-set",
+            "result_branches": result_branches,
+        },
+        result_code=result_code,
+        revision="b",
+        campaign_name="some-fixes",
+        campaign=config.campaign[0],
+        config=config,
+        success_probability=0.2,
+        show_diff=lambda role: "",
+        show_debdiff=lambda: "",
+        publish_blockers=dict,
+    )
+    texts = [
+        li.get_text(" ", strip=True) for li in BeautifulSoup(html, "html.parser")("li")
+    ]
+    assert [text for text in texts if text.startswith("Diff:")] == diff
+
+
 def test_classify_result_code_debian_validate():
     assert (
         classify_result_code("apt-repository-setup-failure", None)

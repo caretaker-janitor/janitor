@@ -61,16 +61,18 @@
             {% else %}
                 {% set debdiff = "" %}
             {% endif %}
-            {% if revision and campaign_name not in ('unchanged', 'control') %}
+            {% set main_branch = run.result_branches|selectattr(0, 'equalto', 'main')|list %}
+            {% set no_changes = result_code in ('nothing-to-do', 'nothing-new-to-do') %}
+            {% if revision and campaign_name not in ('unchanged', 'control') and (main_branch or not no_changes) %}
                 <li>
                     Diff:
-                    {% if run.result_branches|selectattr(0, 'equalto', 'main')|list %}
-                        <a href="/api/run/{{ run_id }}/diff">raw diff</a>,
+                    {% if main_branch %}
+                        <a href="/api/run/{{ run_id }}/diff">raw diff</a>{% if not no_changes %},{% endif %}
                     {% endif %}
                     {% if debdiff %}
                         <a href="/api/run/{{ run_id }}/debdiff?filter_boring=true">raw debdiff</a>,
                         <a href="/api/run/{{ run_id }}/diffoscope?filter_boring=true">diffoscope</a> (<a href="/api/run/{{ run_id }}/diffoscope">unfiltered</a>)
-                    {% else %}
+                    {% elif not no_changes %}
                         binary diffs are not available (missing control run - {{ schedule_control_button(run.id, "schedule control run", id="schedule-control-diff", accesskey=None) }})
                     {% endif %}
                 </li>
