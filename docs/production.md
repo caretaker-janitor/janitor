@@ -124,7 +124,7 @@ location /dists/ {
 }
 
 location /runner/ {
-    proxy_pass http://localhost:9919;
+    proxy_pass http://localhost:9919/;
     proxy_set_header Host $http_host;
 }
 
