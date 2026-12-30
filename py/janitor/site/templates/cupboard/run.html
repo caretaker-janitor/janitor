@@ -63,7 +63,7 @@
             {% endif %}
             {% set main_branch = run.result_branches|selectattr(0, 'equalto', 'main')|list %}
             {% set no_changes = result_code in ('nothing-to-do', 'nothing-new-to-do') %}
-            {% if revision and campaign_name not in ('unchanged', 'control') and (main_branch or not no_changes) %}
+            {% if revision and campaign_name not in ('unchanged', 'control') and (main_branch or not no_changes) and (run.result_branches or result_code == 'success') %}
                 <li>
                     Diff:
                     {% if main_branch %}

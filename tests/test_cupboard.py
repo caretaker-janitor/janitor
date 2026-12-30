@@ -186,6 +186,8 @@ campaign {
         ("nothing-to-do", [], []),
         ("nothing-new-to-do", [], []),
         ("nothing-new-to-do", [("main", "main", "a", "b")], ["Diff: raw diff"]),
+        ("push-failed", [], []),
+        ("command-failed", [], []),
     ],
 )
 def test_render_run_diff(result_code, result_branches, diff):
